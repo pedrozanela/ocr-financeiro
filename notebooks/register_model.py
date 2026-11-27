@@ -7,7 +7,7 @@
 
 # COMMAND ----------
 
-# MAGIC %pip install openai>=1.0.0 mlflow>=2.10.0
+# MAGIC %pip install -U "mlflow>=3.18" "openai>=1.0.0" "databricks-sdk>=0.50"
 # MAGIC %restart_python
 
 # COMMAND ----------
@@ -25,6 +25,16 @@ dbutils.widgets.text("endpoint_name", "extrator-financeiro")
 dbutils.widgets.text("secret_scope", "pedro-zanela-scope")
 dbutils.widgets.text("secret_key",   "techfin-ocr-pat")
 dbutils.widgets.text("skip_endpoint", "false")
+# Modelo LLM usado pelo extrator. Vazio = default do agent.py (endpoint legado).
+# Nome UC de 3 partes (ex.: system.ai.claude-sonnet-4-6) = Unity Gateway.
+dbutils.widgets.text("ocr_model", "")
+# Auth do endpoint para chamar o LLM. Com as duas chaves preenchidas: OAuth M2M de um
+# SP (client_id/secret no secret_scope). Vazias: PAT em secret_scope/secret_key.
+# A passagem automática de auth do Model Serving NÃO cobre model services do Gateway.
+dbutils.widgets.text("sp_client_id_key", "")
+dbutils.widgets.text("sp_client_secret_key", "")
+dbutils.widgets.text("workload_size", "Large")
+dbutils.widgets.text("scale_to_zero", "false")
 
 catalog = dbutils.widgets.get("catalog")
 schema = dbutils.widgets.get("schema")
@@ -32,6 +42,13 @@ ENDPOINT_NAME = dbutils.widgets.get("endpoint_name")
 SECRET_SCOPE  = dbutils.widgets.get("secret_scope")
 SECRET_KEY    = dbutils.widgets.get("secret_key")
 UC_MODEL_NAME = f"{catalog}.{schema}.extrator_financeiro"
+OCR_MODEL     = dbutils.widgets.get("ocr_model").strip()
+WORKLOAD_SIZE = dbutils.widgets.get("workload_size").strip() or "Large"
+SCALE_TO_ZERO = dbutils.widgets.get("scale_to_zero").strip().lower() == "true"
+USE_GATEWAY   = OCR_MODEL.count(".") >= 2
+SP_ID_KEY     = dbutils.widgets.get("sp_client_id_key").strip()
+SP_SECRET_KEY = dbutils.widgets.get("sp_client_secret_key").strip()
+USE_SP_AUTH   = bool(SP_ID_KEY and SP_SECRET_KEY)
 
 mlflow.set_registry_uri("databricks-uc")
 
@@ -49,6 +66,8 @@ if not WORKSPACE_PATH:
 print(f"Workspace path: {WORKSPACE_PATH}")
 print(f"Model name: {UC_MODEL_NAME}")
 print(f"Endpoint: {ENDPOINT_NAME}")
+print(f"LLM: {OCR_MODEL or '(default do agent.py)'} via {'Unity Gateway' if USE_GATEWAY else 'serving-endpoints'}")
+print(f"Auth do endpoint: {f'OAuth M2M (SP em {SECRET_SCOPE}/{SP_ID_KEY})' if USE_SP_AUTH else f'PAT ({SECRET_SCOPE}/{SECRET_KEY})'}")
 
 # COMMAND ----------
 
@@ -107,10 +126,16 @@ with mlflow.start_run(experiment_id=EXPERIMENT_ID, run_name="model-registration"
         artifact_path="agent",
         python_model=AGENT_FILE,
         artifacts=artifacts,
-        pip_requirements=["openai>=1.0.0", "mlflow>=2.10.0", "databricks-sdk>=0.20.0"],
+        pip_requirements=[
+            "openai>=1.0.0",
+            f"mlflow=={mlflow.__version__}",
+            "databricks-sdk>=0.50",
+        ],
         registered_model_name=UC_MODEL_NAME,
         signature=signature,
-        resources=[
+        # Gateway: sem resources (a passagem automática não cobre model services);
+        # a credencial vem das env vars do endpoint.
+        resources=None if USE_GATEWAY else [
             DatabricksServingEndpoint(endpoint_name="databricks-claude-sonnet-4-6"),
             DatabricksServingEndpoint(endpoint_name="databricks-claude-sonnet-4-6-judge"),
         ],
@@ -151,20 +176,28 @@ _host = w.config.host
 if _host and not _host.startswith("http"):
     _host = f"https://{_host}"
 
+env_vars = {"DATABRICKS_HOST": _host}
+if OCR_MODEL:
+    env_vars["OCR_MODEL"] = OCR_MODEL
+if USE_SP_AUTH:
+    # OAuth M2M: o agent.py troca client_id/secret por token em /oidc/v1/token a cada request
+    env_vars["DATABRICKS_CLIENT_ID"] = f"{{{{secrets/{SECRET_SCOPE}/{SP_ID_KEY}}}}}"
+    env_vars["DATABRICKS_CLIENT_SECRET"] = f"{{{{secrets/{SECRET_SCOPE}/{SP_SECRET_KEY}}}}}"
+else:
+    # PAT para chamar o LLM (Claude Sonnet OCR, Opus judge). Expira — preferir SP.
+    env_vars["DATABRICKS_TOKEN"] = f"{{{{secrets/{SECRET_SCOPE}/{SECRET_KEY}}}}}"
+
 served_entity = ServedEntityInput(
     name=ENDPOINT_NAME,
     entity_name=UC_MODEL_NAME,
     entity_version=latest_version,
-    workload_size="Large",
-    scale_to_zero_enabled=False,
-    environment_vars={
-        "DATABRICKS_HOST": _host,
-        # PAT para chamar outros serving endpoints (Claude Sonnet OCR, Opus judge)
-        "DATABRICKS_TOKEN": f"{{{{secrets/{SECRET_SCOPE}/{SECRET_KEY}}}}}",
-    },
+    workload_size=WORKLOAD_SIZE,
+    scale_to_zero_enabled=SCALE_TO_ZERO,
+    environment_vars=env_vars,
 )
+print(f"Served entity: size={WORKLOAD_SIZE} scale_to_zero={SCALE_TO_ZERO} env={sorted(env_vars)}")
 
-config = EndpointCoreConfigInput(served_entities=[served_entity])
+config = EndpointCoreConfigInput(name=ENDPOINT_NAME, served_entities=[served_entity])
 
 # Check if endpoint exists
 try:

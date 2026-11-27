@@ -7,7 +7,7 @@
 
 # COMMAND ----------
 
-# MAGIC %pip install openai>=1.0.0 mlflow>=2.10.0
+# MAGIC %pip install -U "mlflow>=3.18" "openai>=1.0.0" "databricks-sdk>=0.50" "psycopg2-binary>=2.9"
 # MAGIC %restart_python
 
 # COMMAND ----------
@@ -19,11 +19,19 @@ from collections import defaultdict
 # Parametros (injetados via DABs job ou widgets manuais)
 dbutils.widgets.text("catalog", "")
 dbutils.widgets.text("schema", "ocr_financeiro")
+# Fonte das correções: feedback_llm no Lakebase (o app só escreve lá).
+# Sem lakebase_host → cai para a tabela Delta feedback_llm.
+dbutils.widgets.text("lakebase_host", "")
+dbutils.widgets.text("lakebase_db", "ocr_financeiro")
+dbutils.widgets.text("lakebase_project", "ocr-financeiro")
 
 catalog = dbutils.widgets.get("catalog")
 schema = dbutils.widgets.get("schema")
+LAKEBASE_HOST    = dbutils.widgets.get("lakebase_host").strip()
+LAKEBASE_DB      = dbutils.widgets.get("lakebase_db").strip() or "ocr_financeiro"
+LAKEBASE_PROJECT = dbutils.widgets.get("lakebase_project").strip() or "ocr-financeiro"
 
-CORRECTIONS_TABLE = f"{catalog}.{schema}.correcoes"
+FEEDBACK_TABLE = f"{catalog}.{schema}.feedback_llm"
 RESULTS_TABLE = f"{catalog}.{schema}.resultados"
 UC_MODEL_NAME = f"{catalog}.{schema}.extrator_financeiro"
 ENDPOINT_NAME = f"extrator-financeiro"
@@ -44,11 +52,84 @@ MAX_EXAMPLES = 20
 
 # COMMAND ----------
 
-# Conta correções totais vs last model update
-corrections_count = spark.sql(f"SELECT COUNT(*) AS cnt FROM {CORRECTIONS_TABLE}").collect()[0]["cnt"]
-print(f"Total de correções na tabela: {corrections_count}")
+# Correções = última revisão submetida (acao='corrigido') por (doc, campo, te, per),
+# com o extracted_json do resultado para recuperar a fonte.
+_FEEDBACK_SQL_PG = """
+    SELECT f.campo,
+           f.valor_llm::text   AS valor_extraido,
+           f.valor_final::text AS valor_correto,
+           COALESCE(NULLIF(f.tipo_erro_detalhe, ''), f.tipo_erro) AS comentario,
+           f.document_name, f.tipo_entidade, f.periodo, f.fonte_llm,
+           r.extracted_json
+    FROM (
+        SELECT DISTINCT ON (document_name, campo, COALESCE(tipo_entidade, ''), COALESCE(periodo, '')) *
+        FROM feedback_llm
+        WHERE acao = 'corrigido'
+        ORDER BY document_name, campo, COALESCE(tipo_entidade, ''), COALESCE(periodo, ''), submetido_em DESC
+    ) f
+    LEFT JOIN resultados r
+      ON r.document_name = f.document_name
+     AND COALESCE(r.tipo_entidade, '') = COALESCE(f.tipo_entidade, '')
+     AND COALESCE(r.periodo, '') = COALESCE(f.periodo, '')
+    ORDER BY f.campo, f.document_name
+"""
 
-if corrections_count == 0:
+
+def _load_corrections_lakebase():
+    import psycopg2
+    import psycopg2.extras
+    from databricks.sdk import WorkspaceClient
+    w = WorkspaceClient()
+    user = spark.sql("SELECT current_user()").collect()[0][0]
+    endpoint_path = f"projects/{LAKEBASE_PROJECT}/branches/production/endpoints/primary"
+    if hasattr(w, "postgres"):
+        token = w.postgres.generate_database_credential(endpoint=endpoint_path).token
+    else:
+        token = w.api_client.do("POST", "/api/2.0/postgres/credentials", body={"endpoint": endpoint_path}).get("token", "")
+    conn = psycopg2.connect(host=LAKEBASE_HOST, port=5432, dbname=LAKEBASE_DB,
+                            user=user, password=token, sslmode="require")
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(_FEEDBACK_SQL_PG)
+            return [dict(r) for r in cur.fetchall()]
+    finally:
+        conn.close()
+
+
+def _load_corrections_delta():
+    return [r.asDict() for r in spark.sql(f"""
+        SELECT f.campo,
+               CAST(f.valor_llm AS STRING)   AS valor_extraido,
+               CAST(f.valor_final AS STRING) AS valor_correto,
+               COALESCE(NULLIF(f.tipo_erro_detalhe, ''), f.tipo_erro) AS comentario,
+               f.document_name, f.tipo_entidade, f.periodo,
+               CAST(f.fonte_llm AS STRING) AS fonte_llm,
+               r.extracted_json
+        FROM (
+            SELECT *, ROW_NUMBER() OVER (
+                PARTITION BY document_name, campo, COALESCE(tipo_entidade, ''), COALESCE(periodo, '')
+                ORDER BY submetido_em DESC) AS rn
+            FROM {FEEDBACK_TABLE}
+            WHERE acao = 'corrigido'
+        ) f
+        LEFT JOIN {RESULTS_TABLE} r
+          ON f.document_name = r.document_name
+         AND COALESCE(f.tipo_entidade, '') = COALESCE(r.tipo_entidade, '')
+         AND COALESCE(f.periodo, '') = COALESCE(r.periodo, '')
+        WHERE f.rn = 1
+        ORDER BY f.campo, f.document_name
+    """).collect()]
+
+
+if LAKEBASE_HOST:
+    print(f"Lendo correções do Lakebase ({LAKEBASE_HOST} / {LAKEBASE_DB})")
+    rows = _load_corrections_lakebase()
+else:
+    print(f"Lendo correções do Delta ({FEEDBACK_TABLE})")
+    rows = _load_corrections_delta()
+
+print(f"Total de correções submetidas: {len(rows)}")
+if not rows:
     dbutils.notebook.exit("Nenhuma correção encontrada. Modelo não atualizado.")
 
 # COMMAND ----------
@@ -83,37 +164,40 @@ def categorize_error(campo, valor_extraido, valor_correto, comentario):
     return "classificacao_incorreta"
 
 
-def get_fonte(extracted_json_str, campo):
-    if not extracted_json_str:
+def _fonte_str(v):
+    """Fonte pode ser string ou array de FonteItem ({nome, valor, operacao})."""
+    if not v:
+        return ""
+    if isinstance(v, str):
+        return v
+    return json.dumps(v, ensure_ascii=False)
+
+
+def get_fonte(extracted_json, campo, fonte_llm=None):
+    if fonte_llm:
+        if isinstance(fonte_llm, str):
+            try:
+                fonte_llm = json.loads(fonte_llm)
+            except Exception:
+                pass
+        return _fonte_str(fonte_llm)
+    if not extracted_json:
         return ""
     try:
-        data = json.loads(extracted_json_str)
+        # Lakebase devolve JSONB já como dict; Delta devolve string
+        data = extracted_json if isinstance(extracted_json, dict) else json.loads(extracted_json)
         fontes = data.get("fontes", {})
         if campo in fontes:
-            return fontes[campo]
+            return _fonte_str(fontes[campo])
         last = campo.split(".")[-1]
         for k, v in fontes.items():
             if k.endswith(last):
-                return v
+                return _fonte_str(v)
     except Exception:
         pass
     return ""
 
 # COMMAND ----------
-
-# Query corrections with extracted_json context
-rows = spark.sql(f"""
-    SELECT
-        c.campo, c.valor_extraido, c.valor_correto, c.comentario,
-        c.document_name, c.tipo_entidade, c.periodo,
-        r.extracted_json
-    FROM {CORRECTIONS_TABLE} c
-    LEFT JOIN {RESULTS_TABLE} r
-        ON c.document_name = r.document_name
-        AND COALESCE(c.tipo_entidade, '') = COALESCE(r.tipo_entidade, '')
-        AND COALESCE(c.periodo, '') = COALESCE(r.periodo, '')
-    ORDER BY c.campo, c.document_name
-""").collect()
 
 print(f"{len(rows)} correções com contexto")
 
@@ -128,7 +212,7 @@ for row in rows:
         row["valor_correto"] or "0",
         row["comentario"] or "",
     )
-    fonte = get_fonte(row["extracted_json"], row["campo"])
+    fonte = get_fonte(row["extracted_json"], row["campo"], row.get("fonte_llm"))
     groups[(row["campo"], cat)].append({
         "document_name": row["document_name"],
         "valor_extraido": row["valor_extraido"],
@@ -211,6 +295,17 @@ print(f"Few-shot examples salvos em {fewshot_volume_path}")
 import mlflow
 from mlflow.models.signature import ModelSignature
 from mlflow.types.schema import Schema, ColSpec
+from databricks.sdk import WorkspaceClient
+
+# Config atual do endpoint (definida pelo register_model): preservada no update.
+_w = WorkspaceClient()
+_current = _w.serving_endpoints.get(ENDPOINT_NAME).config.served_entities[0]
+CURRENT_ENV = dict(_current.environment_vars or {})
+OCR_MODEL = CURRENT_ENV.get("OCR_MODEL", "")
+USE_GATEWAY = OCR_MODEL.count(".") >= 2
+print(f"Endpoint atual: entity={_current.name} v{_current.entity_version} size={_current.workload_size} "
+      f"scale_to_zero={_current.scale_to_zero_enabled} env={sorted(CURRENT_ENV)}")
+print(f"LLM: {OCR_MODEL or '(default do agent.py)'} via {'Unity Gateway' if USE_GATEWAY else 'serving-endpoints'}")
 
 mlflow.set_registry_uri("databricks-uc")
 
@@ -247,9 +342,15 @@ with mlflow.start_run(experiment_id=EXPERIMENT_ID, run_name="auto-fewshot-update
         artifact_path="agent",
         python_model=AGENT_FILE,
         artifacts=artifacts,
-        pip_requirements=["openai>=1.0.0", "mlflow>=2.10.0", "databricks-sdk>=0.20.0"],
+        pip_requirements=[
+            "openai>=1.0.0",
+            f"mlflow=={mlflow.__version__}",
+            "databricks-sdk>=0.50",
+        ],
         registered_model_name=UC_MODEL_NAME,
         signature=signature,
+        # Sem resources: a credencial do LLM vem das env vars do endpoint
+        # (preservadas abaixo), igual ao register_model.
     )
     print(f"Run ID: {run.info.run_id}")
 
@@ -274,13 +375,16 @@ import requests
 host = dbutils.notebook.entry_point.getDbutils().notebook().getContext().apiUrl().getOrElse(None)
 token = dbutils.notebook.entry_point.getDbutils().notebook().getContext().apiToken().getOrElse(None)
 
+# Preserva nome do served entity, tamanho, scale-to-zero e env vars (OCR_MODEL,
+# DATABRICKS_HOST, referências a secrets) — antes o update apagava tudo isso.
 config = {
     "served_entities": [{
-        "name": "techfin-ocr-v4",
+        "name": _current.name,
         "entity_name": UC_MODEL_NAME,
         "entity_version": str(latest_version),
-        "workload_size": "Large",
-        "scale_to_zero_enabled": False
+        "workload_size": getattr(_current.workload_size, "value", _current.workload_size) or "Large",
+        "scale_to_zero_enabled": bool(_current.scale_to_zero_enabled),
+        "environment_vars": CURRENT_ENV,
     }]
 }
 

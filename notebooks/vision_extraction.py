@@ -34,6 +34,8 @@ dbutils.widgets.text("volume_path",  "")
 dbutils.widgets.text("pdf_name",     "")
 dbutils.widgets.text("dpi",          "144")
 dbutils.widgets.text("extractor_endpoint", "extrator-financeiro")
+# LLM do OCR por imagem. Nome UC (ex.: system.ai.claude-sonnet-4-6) = Unity Gateway.
+dbutils.widgets.text("vision_model", "databricks-claude-sonnet-4-6")
 
 _cat = dbutils.widgets.get("catalog")
 _sch = dbutils.widgets.get("schema")
@@ -54,14 +56,16 @@ RESULTS_TABLE = f"{_cat}.{_sch}.resultados"
 FINAL_TABLE   = f"{_cat}.{_sch}.resultados_final"
 DOCS_TABLE    = f"{_cat}.{_sch}.documentos"
 
-VISION_ENDPOINT  = "databricks-claude-sonnet-4-6"
+VISION_ENDPOINT  = dbutils.widgets.get("vision_model").strip() or "databricks-claude-sonnet-4-6"
+VISION_GATEWAY   = VISION_ENDPOINT.count(".") >= 2   # nome UC (system.ai.*) → Unity Gateway
 MODELO_VERSAO    = f"vision-{VISION_ENDPOINT}"
 WORKSPACE_URL    = spark.conf.get("spark.databricks.workspaceUrl")
 if not WORKSPACE_URL.startswith("http"):
     WORKSPACE_URL = f"https://{WORKSPACE_URL}"
 TOKEN            = dbutils.notebook.entry_point.getDbutils().notebook().getContext().apiToken().getOrElse(None)
 CURRENT_USER     = spark.sql("SELECT current_user()").collect()[0][0]
-VISION_URL       = f"{WORKSPACE_URL}/serving-endpoints/{VISION_ENDPOINT}/invocations"
+VISION_URL       = (f"{WORKSPACE_URL}/ai-gateway/mlflow/v1/chat/completions" if VISION_GATEWAY
+                    else f"{WORKSPACE_URL}/serving-endpoints/{VISION_ENDPOINT}/invocations")
 VISION_HEADERS   = {"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"}
 
 EXTRACTOR_URL     = f"{WORKSPACE_URL}/serving-endpoints/{EXTRACTOR_ENDPOINT}/invocations"
@@ -306,6 +310,8 @@ def call_vision_ocr(images: list[dict], pdf_name: str,
         ],
         "max_tokens": 8192,
     }
+    if VISION_GATEWAY:
+        payload["model"] = VISION_ENDPOINT
     resp = requests.post(VISION_URL, headers=VISION_HEADERS, json=payload, timeout=300)
     resp.raise_for_status()
     body       = resp.json()

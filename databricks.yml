@@ -34,29 +34,71 @@ variables:
   lakebase_host:
     description: "Lakebase Postgres endpoint host"
     default: ""
+  lakebase_project:
+    description: "Projeto Lakebase usado para gerar a credencial nos jobs"
+    default: "ocr-financeiro"
+  ocr_model:
+    description: "LLM do extrator. Vazio = default do agent.py (endpoint pay-per-token). Nome UC (system.ai.*) = Unity Gateway, sem PAT"
+    default: ""
+  chat_model:
+    description: "LLM do chat da revisão. Nome UC (system.ai.*) = Unity Gateway"
+    default: "databricks-claude-sonnet-4-6"
+  vision_model:
+    description: "LLM do OCR por imagem (modo vision). Nome UC (system.ai.*) = Unity Gateway"
+    default: "databricks-claude-sonnet-4-6"
+  llm_sp_client_id_key:
+    description: "Chave (em secret_scope) do client_id do SP que o endpoint usa p/ chamar o LLM. Vazio = PAT em secret_key"
+    default: ""
+  llm_sp_client_secret_key:
+    description: "Chave (em secret_scope) do client_secret OAuth desse SP"
+    default: ""
+  endpoint_workload_size:
+    default: "Large"
+  endpoint_scale_to_zero:
+    default: "false"
 
 workspace:
   root_path: /Workspace/Users/${workspace.current_user.userName}/.bundle/ocr-financeiro
 
 targets:
-  # ── Ambiente pessoal (fevm-pzanela) ───────────────────────────────────
+  # ── Ambiente pessoal (fevm-pzanela) — workspace renovado 2026-06 ─────
+  # Workspace: fevm-pzanela-classic-aws.cloud.databricks.com (novo, o antigo fevm-fevm-* expirou)
+  # Catalog: pzanela_classic_aws_catalog (sem prefixo fevm_ agora)
+  # Lakebase Autoscaling (API nova): ocr-financeiro-pz, db databricks_postgres
   fevm_pzanela:
     workspace:
-      profile: fe-vm-fevm-pzanela-classic-aws
+      profile: fevm-pzanela-classic-aws
     variables:
-      catalog: fevm_pzanela_classic_aws_catalog
-      warehouse_id: "2cfb6ce796f96ba4"
-      serverless_warehouse_id: "2cfb6ce796f96ba4"
-      lakebase_host: "ep-raspy-credit-d2j0p33d.database.us-east-1.cloud.databricks.com"
+      catalog: pzanela_classic_aws_catalog
+      warehouse_id: "1f1cd7a4c3054941"
+      serverless_warehouse_id: "1f1cd7a4c3054941"
+      lakebase_host: "ep-red-dream-d2e9q92n.database.us-east-1.cloud.databricks.com"
+      lakebase_project: "ocr-financeiro-pz"
+      app_sp_id: "2c0a0865-9127-4af2-96c3-c6ee6965de24"
+      # FEVM bloqueia endpoints pay-per-token (403 "Please use Unity Gateway") desde out/2026
+      ocr_model: "system.ai.claude-sonnet-4-6"
+      chat_model: "system.ai.claude-sonnet-4-6"
+      vision_model: "system.ai.claude-sonnet-4-6"
+      endpoint_scale_to_zero: "true"
+      # Endpoint chama o Gateway como o SP ocr-financeiro-llm (OAuth M2M, secret até nov/2028).
+      # A passagem automática de auth do Model Serving não cobre model services do Gateway.
+      llm_sp_client_id_key: "ocr-llm-sp-client-id"
+      llm_sp_client_secret_key: "ocr-llm-sp-client-secret"
     resources:
       apps:
         ocr_financeiro_app:
           resources:
             - name: "postgres"
-              postgres:
-                branch: "projects/ocr-financeiro/branches/production"
-                database: "projects/ocr-financeiro/branches/production/databases/db-w3xq-63lbn7fhdv"
+              database:
+                instance_name: "ocr-financeiro-pz"
+                database_name: "ocr_financeiro"
                 permission: "CAN_CONNECT_AND_CREATE"
+          config:
+            env:
+              - name: LAKEBASE_INSTANCE
+                value: "ocr-financeiro-pz"
+              - name: LAKEBASE_DB
+                value: "ocr_financeiro"
 
   # ── Ambientes do cliente ───────────────────────────────────────────────────
   fevm:
@@ -75,6 +117,35 @@ targets:
       catalog: catalog_nqc8lc_8uoefp
       warehouse_id: "970182bc1a3cc5a0"
       serverless_warehouse_id: "970182bc1a3cc5a0"
+
+  # ── Workspace Azure (adb-984752964297111) — pedro.zanela ────────────────────
+  # Schema pedro_zanela.ocr_financeiro com tabelas Delta já existe.
+  # Lakebase Autoscaling: instance ocr-financeiro-pz, db databricks_postgres (API nova).
+  azure:
+    workspace:
+      profile: fe-azure
+    variables:
+      catalog: pedro_zanela
+      warehouse_id: "148ccb90800933a1"
+      serverless_warehouse_id: "148ccb90800933a1"
+      secret_scope: "pedro-zanela-scope"
+      secret_key: "techfin-ocr-pat"
+      lakebase_host: "ep-delicate-mud-e1xp9tls.database.eastus2.azuredatabricks.net"
+    resources:
+      apps:
+        ocr_financeiro_app:
+          resources:
+            - name: "postgres"
+              database:
+                instance_name: "ocr-financeiro-pz"
+                database_name: "databricks_postgres"
+                permission: "CAN_CONNECT_AND_CREATE"
+          config:
+            env:
+              - name: LAKEBASE_INSTANCE
+                value: "ocr-financeiro-pz"
+              - name: LAKEBASE_DB
+                value: "databricks_postgres"
 
   dev:
     default: true
@@ -143,7 +214,7 @@ resources:
           notebook_task:
             notebook_path: ./notebooks/setup_lakebase.py
             base_parameters:
-              project_name: "ocr-financeiro"
+              project_name: ${var.lakebase_project}
               database_name: "ocr_financeiro"
               sp_client_id: ${var.app_sp_id}
               catalog: ${var.catalog}
@@ -189,6 +260,11 @@ resources:
               endpoint_name: ${var.endpoint_name}
               secret_scope: ${var.secret_scope}
               secret_key: ${var.secret_key}
+              ocr_model: ${var.ocr_model}
+              sp_client_id_key: ${var.llm_sp_client_id_key}
+              sp_client_secret_key: ${var.llm_sp_client_secret_key}
+              workload_size: ${var.endpoint_workload_size}
+              scale_to_zero: ${var.endpoint_scale_to_zero}
             source: WORKSPACE
           environment_key: default
       performance_target: PERFORMANCE_OPTIMIZED
@@ -229,7 +305,7 @@ resources:
               endpoint: ${var.endpoint_name}
               lakebase_host: ${var.lakebase_host}
               lakebase_db: "ocr_financeiro"
-              lakebase_project: "ocr-financeiro"
+              lakebase_project: ${var.lakebase_project}
             source: WORKSPACE
           environment_key: default
       performance_target: PERFORMANCE_OPTIMIZED
@@ -251,7 +327,7 @@ resources:
               endpoint: ${var.endpoint_name}
               lakebase_host: ${var.lakebase_host}
               lakebase_db: "ocr_financeiro"
-              lakebase_project: "ocr-financeiro"
+              lakebase_project: ${var.lakebase_project}
             source: WORKSPACE
           environment_key: default
       performance_target: PERFORMANCE_OPTIMIZED
@@ -269,6 +345,9 @@ resources:
             base_parameters:
               catalog: ${var.catalog}
               schema: ${var.schema}
+              lakebase_host: ${var.lakebase_host}
+              lakebase_db: "ocr_financeiro"
+              lakebase_project: ${var.lakebase_project}
             source: WORKSPACE
           environment_key: default
       performance_target: PERFORMANCE_OPTIMIZED
@@ -294,10 +373,11 @@ resources:
               schema: ${var.schema}
               volume_path: ""
               extractor_endpoint: ${var.endpoint_name}
+              vision_model: ${var.vision_model}
               pdf_name: ""
               lakebase_host: ${var.lakebase_host}
               lakebase_db: "ocr_financeiro"
-              lakebase_project: "ocr-financeiro"
+              lakebase_project: ${var.lakebase_project}
             source: WORKSPACE
           environment_key: default
       performance_target: PERFORMANCE_OPTIMIZED
@@ -320,6 +400,10 @@ resources:
               max_workers: "3"
               reprocess_existing: "false"
               pdf_filter: ""
+              vision_model: ${var.vision_model}
+              lakebase_host: ${var.lakebase_host}
+              lakebase_db: "ocr_financeiro"
+              lakebase_project: ${var.lakebase_project}
             source: WORKSPACE
           environment_key: default
       performance_target: PERFORMANCE_OPTIMIZED
@@ -365,7 +449,9 @@ resources:
           - name: LAKEBASE_DB
             value: "ocr_financeiro"
           - name: LAKEBASE_PROJECT
-            value: "ocr-financeiro"
+            value: ${var.lakebase_project}
+          - name: CHAT_MODEL_ENDPOINT
+            value: ${var.chat_model}
       permissions:
         - level: CAN_MANAGE
           user_name: ${workspace.current_user.userName}

@@ -28,6 +28,10 @@ dbutils.widgets.text("reprocess_existing", "false")  # "true" = reprocessa mesmo
 dbutils.widgets.text("extractor_endpoint", "extrator-financeiro")
 dbutils.widgets.text("secret_scope",       "ocr-financeiro")
 dbutils.widgets.text("secret_key",         "pat-servico")
+dbutils.widgets.text("vision_model",       "databricks-claude-sonnet-4-6")
+dbutils.widgets.text("lakebase_host",      "")
+dbutils.widgets.text("lakebase_db",        "ocr_financeiro")
+dbutils.widgets.text("lakebase_project",   "ocr-financeiro")
 
 _cat = dbutils.widgets.get("catalog")
 _sch = dbutils.widgets.get("schema")
@@ -41,7 +45,8 @@ SECRET_SCOPE        = dbutils.widgets.get("secret_scope")
 SECRET_KEY          = dbutils.widgets.get("secret_key")
 
 RESULTS_TABLE = f"{_cat}.{_sch}.resultados"
-VISION_NOTEBOOK = "/Users/pedro.zanela@databricks.com/techfin/notebooks/vision_extraction"
+# Relativo a este notebook: funciona em qualquer root do bundle
+VISION_NOTEBOOK = "./vision_extraction"
 
 print(f"Volume          : {VOLUME_PATH}")
 print(f"Filtro          : {PDF_FILTER or '(todos)'}")
@@ -97,6 +102,10 @@ def run_vision_notebook(pdf_name: str) -> dict:
                 "extractor_endpoint": EXTRACTOR_ENDPOINT,
                 "secret_scope":       SECRET_SCOPE,
                 "secret_key":         SECRET_KEY,
+                "vision_model":       dbutils.widgets.get("vision_model"),
+                "lakebase_host":      dbutils.widgets.get("lakebase_host"),
+                "lakebase_db":        dbutils.widgets.get("lakebase_db"),
+                "lakebase_project":   dbutils.widgets.get("lakebase_project"),
             },
         )
         stat["status"]  = "ok" if result == "ok" else "error"

@@ -269,6 +269,36 @@ def clean_schema(schema: dict) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Roteamento do LLM: Unity Gateway x serving-endpoints (legado)
+# ---------------------------------------------------------------------------
+DEFAULT_OCR_MODEL = "databricks-claude-sonnet-4"
+
+
+def ocr_model_name() -> str:
+    return os.environ.get("OCR_MODEL", DEFAULT_OCR_MODEL)
+
+
+def is_uc_model_service(model: str) -> bool:
+    """Nome UC de três partes (ex.: system.ai.claude-sonnet-4-6) = model service
+    do Unity Gateway. Nome sem ponto (ex.: databricks-claude-sonnet-4-6) = endpoint
+    pay-per-token legado."""
+    return model.count(".") >= 2
+
+
+def llm_base_url(host: str) -> str:
+    """Base URL OpenAI-compatible para o modelo configurado em OCR_MODEL.
+
+    Workspaces que bloqueiam endpoints pay-per-token ("Please use Unity Gateway")
+    precisam do Gateway: /ai-gateway/mlflow/v1 + model=<catálogo>.<schema>.<service>.
+    LLM_BASE_PATH sobrescreve a escolha automática.
+    """
+    path = os.environ.get("LLM_BASE_PATH", "").strip()
+    if not path:
+        path = "/ai-gateway/mlflow/v1" if is_uc_model_service(ocr_model_name()) else "/serving-endpoints"
+    return f"{host.rstrip('/')}{path}"
+
+
+# ---------------------------------------------------------------------------
 # Modelo MLflow
 # ---------------------------------------------------------------------------
 class TechFinExtractorAgent(PythonModel):
@@ -322,14 +352,22 @@ class TechFinExtractorAgent(PythonModel):
                     token = w.config.token
 
                 if not token:
+                    # SDK atual: authenticate() sem argumento devolve os headers.
+                    # Cobre o provider de Model Serving (passagem automática de
+                    # auth via resources declarados no log_model).
+                    auth_headers = {}
                     try:
-                        auth_headers = {}
-                        w.config.authenticate(auth_headers.update)
-                        bearer = auth_headers.get("Authorization", "")
-                        if bearer.startswith("Bearer "):
-                            token = bearer[len("Bearer "):]
+                        auth_headers = w.config.authenticate() or {}
                     except TypeError:
-                        pass
+                        try:
+                            w.config.authenticate(auth_headers.update)  # SDK antigo
+                        except Exception as e:
+                            print(f"[agent] authenticate() (SDK antigo) falhou: {e}")
+                    except Exception as e:
+                        print(f"[agent] authenticate() falhou: {e}")
+                    bearer = auth_headers.get("Authorization", "")
+                    if bearer.startswith("Bearer "):
+                        token = bearer[len("Bearer "):]
 
                 if not token:
                     try:
@@ -361,10 +399,7 @@ class TechFinExtractorAgent(PythonModel):
         if not host.startswith("http"):
             host = f"https://{host}"
 
-        return OpenAI(
-            api_key=token,
-            base_url=f"{host.rstrip('/')}/serving-endpoints",
-        )
+        return OpenAI(api_key=token, base_url=llm_base_url(host))
 
     def load_context(self, context):
         # NÃO inicializar o client aqui — credenciais OAuth M2M são injetadas
@@ -469,7 +504,7 @@ class TechFinExtractorAgent(PythonModel):
         )
         try:
             response = client.chat.completions.create(
-                model=os.environ.get("JUDGE_MODEL", os.environ.get("OCR_MODEL", "databricks-claude-sonnet-4")),
+                model=os.environ.get("JUDGE_MODEL", ocr_model_name()),
                 messages=[
                     {"role": "system", "content": JUDGE_SYSTEM_PROMPT},
                     {"role": "user",   "content": user_msg},
@@ -758,6 +793,14 @@ class TechFinExtractorAgent(PythonModel):
             if not current_val or (isinstance(current_val, (int, float)) and abs(current_val) < 0.01):
                 continue
 
+            # Totais/subtotais da DRE são recalculados pela cascata a partir dos
+            # componentes. Reclassificá-los zera o total (ex.: fonte "DEDUÇÕES" casa
+            # com o alias de impostos_incidentes_sobre_vendas) ou move o total para
+            # um componente e gera dupla contagem (ex.: total_despesas_operacionais →
+            # despesas_gerais). Só reclassifica se nenhum componente tem valor.
+            if self._dre_aggregate_has_components(result, campo):
+                continue
+
             # Check each item in the fonte (split by " + ")
             items = [s.strip() for s in fonte_text.split(" + ")]
             for item in items:
@@ -780,8 +823,12 @@ class TechFinExtractorAgent(PythonModel):
                 if campo.split(".")[-1] in unique_fields:
                     # Current field name is among targets — alias is ambiguous
                     continue
-                # Pick the target that is NOT the current campo
-                target = next((tp for tp in target_paths if tp != campo), None)
+                # Pick the target that is NOT the current campo — e nunca cruza
+                # demonstrativos (ex.: fonte "IRPJ" de dre.provisao_imposto_de_renda
+                # não pode virar ativo_circulante.impostos_a_recuperar)
+                is_dre = campo.startswith("dre.")
+                target = next((tp for tp in target_paths
+                               if tp != campo and tp.startswith("dre.") == is_dre), None)
                 if target:
                     moves.append((campo, target, current_val, item_name))
 
@@ -932,6 +979,85 @@ class TechFinExtractorAgent(PythonModel):
         "amortizacao",
     ]
 
+    # Totais com componente primário (push-down quando só o total foi extraído)
+    _DRE_TOTAL_TO_PRIMARY = {
+        "despesas_financeiras": {
+            "primary": "encargos_financeiros",
+            "components": ["encargos_financeiros", "descontos_concedidos", "variacao_cambial_nao_paga"],
+        },
+        "total_receitas_financeiras": {
+            "primary": "receitas_financeiras",
+            "components": ["receitas_financeiras", "variacao_cambial_nao_recebida"],
+        },
+        "receita_operacional_bruta": {
+            "primary": "receita_venda_produto_mercadoria",
+            "components": ["receita_venda_produto_mercadoria", "receita_servicos_arrendamento"],
+        },
+        "total_deducoes": {
+            "primary": "impostos_incidentes_sobre_vendas",
+            "components": ["vendas_anuladas", "abatimentos", "impostos_incidentes_sobre_vendas"],
+        },
+        "total_custo": {
+            "primary": "custo_servicos_produtos_mercadorias_vendidas",
+            "components": ["custo_servicos_produtos_mercadorias_vendidas", "superveniencias_ativas"],
+        },
+    }
+
+    # Cascata — soma simples respeitando sinais do documento (Regra 22)
+    _DRE_CASCADE_PHASE1 = [
+        ("receita_operacional_liquida", ["receita_operacional_bruta", "total_deducoes", "incentivos_a_exportacoes"]),
+        ("lucro_bruto", ["receita_operacional_liquida", "total_custo"]),
+        ("lucro_operacional", ["lucro_bruto", "total_despesas_operacionais"]),
+        ("lucro_financeiro", ["lucro_operacional", "despesas_financeiras", "total_receitas_financeiras"]),
+        ("lucro_antes_imposto_de_renda", ["lucro_financeiro", "resultado_de_equivalencia_patrimonial", "receita_nao_operacional", "despesa_nao_operacional", "saldo_correcao_monetaria", "resultado_alienacao_ativos"]),
+    ]
+    _DRE_CASCADE_PHASE2 = [
+        ("lucro_antes_participacoes", ["lucro_antes_imposto_de_renda", "provisao_imposto_de_renda", "csll"]),
+        ("lucro_antes_participacao_minoritaria", ["lucro_antes_participacoes", "participacoes_gratificacoes_estatutarias"]),
+        ("lucro_liquido", ["lucro_antes_participacao_minoritaria", "participacao_minoritarios"]),
+    ]
+
+    @classmethod
+    def _dre_aggregate_components(cls) -> dict:
+        """Campo agregado da DRE → componentes de que ele é calculado."""
+        agg = {"total_despesas_operacionais": list(cls._DRE_DESP_OP_COMPONENTES)}
+        for total, cfg in cls._DRE_TOTAL_TO_PRIMARY.items():
+            agg[total] = list(cfg["components"])
+        for field, comps in cls._DRE_CASCADE_PHASE1 + cls._DRE_CASCADE_PHASE2:
+            agg[field] = list(comps)
+        return agg
+
+    @staticmethod
+    def _has_fonte(result, campo: str) -> bool:
+        """O campo foi lido de uma linha do documento (tem fonte registrada)?"""
+        fonte = (result.get("fontes") or {}).get(campo)
+        return bool(fonte) and fonte != "N/A"
+
+    @staticmethod
+    def _aviso_total_diverge(postprocessed, campo, valor, soma, componentes):
+        postprocessed.append({
+            "tipo": "aviso_fonte_inconsistente",
+            "campo": campo,
+            "valor_campo": round(valor, 2),
+            "soma_fontes": round(soma, 2),
+            "diferenca": round(valor - soma, 2),
+            "motivo": (
+                "Total impresso no documento mantido (Regra 23). A soma dos "
+                f"componentes ({' + '.join(componentes)}) diverge: provável item "
+                "não extraído ou dupla contagem — conferir no PDF."
+            ),
+        })
+
+    @classmethod
+    def _dre_aggregate_has_components(cls, result, campo: str) -> bool:
+        if not campo.startswith("dre."):
+            return False
+        comps = cls._dre_aggregate_components().get(campo.split(".", 1)[1])
+        if not comps:
+            return False
+        dre = result.get("dre") or {}
+        return any(abs(dre.get(c) or 0) > 0.01 for c in comps)
+
     @classmethod
     def _postprocess_cascata_dre(cls, result):
         """Corrige inconsistências aritméticas na cascata da DRE:
@@ -963,8 +1089,13 @@ class TechFinExtractorAgent(PythonModel):
         # (2) total_despesas_operacionais = soma dos componentes
         postprocessed = result.get("_postprocessed", [])
         components_sum = sum(dre.get(f) or 0 for f in cls._DRE_DESP_OP_COMPONENTES)
+        has_components = any(abs(dre.get(f) or 0) > 0.01 for f in cls._DRE_DESP_OP_COMPONENTES)
         current_total = dre.get("total_despesas_operacionais") or 0
-        if abs(current_total - components_sum) > 1:
+        if (has_components and abs(current_total - components_sum) > 1
+                and abs(current_total) > 0.01 and cls._has_fonte(result, "dre.total_despesas_operacionais")):
+            cls._aviso_total_diverge(postprocessed, "dre.total_despesas_operacionais",
+                                     current_total, components_sum, cls._DRE_DESP_OP_COMPONENTES)
+        elif has_components and abs(current_total - components_sum) > 1:
             postprocessed.append({
                 "campo": "dre.total_despesas_operacionais",
                 "original": current_total,
@@ -978,34 +1109,14 @@ class TechFinExtractorAgent(PythonModel):
         # Se total > 0 e TODOS os componentes = 0, move total → componente primário.
         # IMPORTANTE: roda ANTES da cascata para que despesas_financeiras,
         # total_receitas_financeiras etc. estejam corretos.
-        _TOTAL_TO_PRIMARY = {
-            "despesas_financeiras": {
-                "primary": "encargos_financeiros",
-                "components": ["encargos_financeiros", "descontos_concedidos", "variacao_cambial_nao_paga"],
-            },
-            "total_receitas_financeiras": {
-                "primary": "receitas_financeiras",
-                "components": ["receitas_financeiras", "variacao_cambial_nao_recebida"],
-            },
-            "receita_operacional_bruta": {
-                "primary": "receita_venda_produto_mercadoria",
-                "components": ["receita_venda_produto_mercadoria", "receita_servicos_arrendamento"],
-            },
-            "total_deducoes": {
-                "primary": "impostos_incidentes_sobre_vendas",
-                "components": ["vendas_anuladas", "abatimentos", "impostos_incidentes_sobre_vendas"],
-            },
-            "total_custo": {
-                "primary": "custo_servicos_produtos_mercadorias_vendidas",
-                "components": ["custo_servicos_produtos_mercadorias_vendidas", "superveniencias_ativas"],
-            },
-        }
-        for total_field, cfg in _TOTAL_TO_PRIMARY.items():
+        for total_field, cfg in cls._DRE_TOTAL_TO_PRIMARY.items():
             total_val = dre.get(total_field) or 0
-            if abs(total_val) < 1:
-                continue
             comp_sum = sum(abs(dre.get(c) or 0) for c in cfg["components"])
-            if comp_sum < 1:
+            # Nada extraído → nada a fazer. Total zerado mas componentes com valor
+            # → recalcula o total a partir deles (antes ficava 0 e quebrava a cascata).
+            if abs(total_val) < 1 and comp_sum < 1:
+                continue
+            if abs(total_val) >= 1 and comp_sum < 1:
                 # All components are zero but total has value → push down to primary
                 postprocessed.append({
                     "campo": f"dre.{cfg['primary']}",
@@ -1014,8 +1125,14 @@ class TechFinExtractorAgent(PythonModel):
                     "motivo": f"Movido de dre.{total_field} (componentes zerados)",
                 })
                 dre[cfg["primary"]] = total_val
-            # Recalculate total from components
+            # Recalculate total from components — exceto se o total foi lido do
+            # documento: aí mantém e só avisa (componente faltando ≠ total errado)
             new_total = sum(dre.get(c) or 0 for c in cfg["components"])
+            if (abs(total_val) >= 1 and comp_sum >= 1 and abs(total_val - new_total) > 1
+                    and cls._has_fonte(result, f"dre.{total_field}")):
+                cls._aviso_total_diverge(postprocessed, f"dre.{total_field}",
+                                         total_val, new_total, cfg["components"])
+                continue
             if abs(total_val - new_total) > 0.01:
                 postprocessed.append({
                     "campo": f"dre.{total_field}",
@@ -1028,18 +1145,14 @@ class TechFinExtractorAgent(PythonModel):
         # (2b) Recalcula campos-cascata da DRE — soma simples respeitando
         # sinais do documento (Regra 22). Roda DEPOIS de _TOTAL_TO_PRIMARY.
         # Fase 1: cascata até LAIR
-        _CASCADE_PHASE1 = [
-            ("receita_operacional_liquida", ["receita_operacional_bruta", "total_deducoes", "incentivos_a_exportacoes"]),
-            ("lucro_bruto", ["receita_operacional_liquida", "total_custo"]),
-            ("lucro_operacional", ["lucro_bruto", "total_despesas_operacionais"]),
-            ("lucro_financeiro", ["lucro_operacional", "despesas_financeiras", "total_receitas_financeiras"]),
-            ("lucro_antes_imposto_de_renda", ["lucro_financeiro", "resultado_de_equivalencia_patrimonial", "receita_nao_operacional", "despesa_nao_operacional", "saldo_correcao_monetaria", "resultado_alienacao_ativos"]),
-        ]
-
         def _recalc(field, components):
             calc = sum(dre.get(f) or 0 for f in components)
             has_inputs = any(abs(dre.get(f) or 0) > 0 for f in components)
             old_val = dre.get(field) or 0
+            if (has_inputs and abs(old_val) > 0.01 and abs(old_val - calc) > 1
+                    and cls._has_fonte(result, f"dre.{field}")):
+                cls._aviso_total_diverge(postprocessed, f"dre.{field}", old_val, calc, components)
+                return
             if has_inputs and abs(old_val - calc) > 0.01:
                 desc = " + ".join(components)
                 postprocessed.append({
@@ -1051,7 +1164,7 @@ class TechFinExtractorAgent(PythonModel):
             if has_inputs:
                 dre[field] = round(calc, 2)
 
-        for field, components in _CASCADE_PHASE1:
+        for field, components in cls._DRE_CASCADE_PHASE1:
             _recalc(field, components)
 
         # (3) Checar sinal de provisao_imposto_de_renda via cascata (soma simples)
@@ -1079,12 +1192,7 @@ class TechFinExtractorAgent(PythonModel):
                 dre["provisao_imposto_de_renda"] = round(-provisao, 2)
 
         # Fase 2: cascata pós-IRPJ até lucro_liquido
-        _CASCADE_PHASE2 = [
-            ("lucro_antes_participacoes", ["lucro_antes_imposto_de_renda", "provisao_imposto_de_renda", "csll"]),
-            ("lucro_antes_participacao_minoritaria", ["lucro_antes_participacoes", "participacoes_gratificacoes_estatutarias"]),
-            ("lucro_liquido", ["lucro_antes_participacao_minoritaria", "participacao_minoritarios"]),
-        ]
-        for field, components in _CASCADE_PHASE2:
+        for field, components in cls._DRE_CASCADE_PHASE2:
             _recalc(field, components)
 
         if postprocessed:
@@ -1207,7 +1315,7 @@ class TechFinExtractorAgent(PythonModel):
         results = []
         for text in texts:
             response = client.chat.completions.create(
-                model=os.environ.get("OCR_MODEL", "databricks-claude-sonnet-4"),
+                model=ocr_model_name(),
                 messages=[
                     {"role": "system", "content": self._system_prompt()},
                     {"role": "user",   "content": self._user_prompt(text)},

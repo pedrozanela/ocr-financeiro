@@ -38,6 +38,7 @@ dbutils.widgets.text("pdf_filter",   "")
 dbutils.widgets.text("dpi",          "144")
 # Endpoint do extrator fine-tuned (igual ao batch_job)
 dbutils.widgets.text("extractor_endpoint", "extrator-financeiro")
+dbutils.widgets.text("vision_model", "databricks-claude-sonnet-4-6")  # system.ai.* = Unity Gateway
 
 _cat = dbutils.widgets.get("catalog")
 _sch = dbutils.widgets.get("schema")
@@ -49,12 +50,14 @@ DPI                = int(dbutils.widgets.get("dpi"))
 EXTRACTOR_ENDPOINT = dbutils.widgets.get("extractor_endpoint")
 
 # Endpoint Vision (Foundation Model nativo — sem chave externa)
-VISION_ENDPOINT = "databricks-claude-sonnet-4-6"
+VISION_ENDPOINT = dbutils.widgets.get("vision_model").strip() or "databricks-claude-sonnet-4-6"
+VISION_GATEWAY  = VISION_ENDPOINT.count(".") >= 2
 WORKSPACE_URL   = spark.conf.get("spark.databricks.workspaceUrl")
 if not WORKSPACE_URL.startswith("http"):
     WORKSPACE_URL = f"https://{WORKSPACE_URL}"
 TOKEN            = dbutils.notebook.entry_point.getDbutils().notebook().getContext().apiToken().getOrElse(None)
-VISION_URL       = f"{WORKSPACE_URL}/serving-endpoints/{VISION_ENDPOINT}/invocations"
+VISION_URL       = (f"{WORKSPACE_URL}/ai-gateway/mlflow/v1/chat/completions" if VISION_GATEWAY
+                    else f"{WORKSPACE_URL}/serving-endpoints/{VISION_ENDPOINT}/invocations")
 VISION_HEADERS   = {"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"}
 
 # Endpoint extrator (fine-tuned, igual ao batch_job)
@@ -210,6 +213,8 @@ def call_vision_ocr(images: list[dict], pdf_name: str,
         ],
         "max_tokens": 8192,
     }
+    if VISION_GATEWAY:
+        payload["model"] = VISION_ENDPOINT
 
     resp = requests.post(VISION_URL, headers=VISION_HEADERS, json=payload, timeout=300)
     resp.raise_for_status()
