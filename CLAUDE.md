@@ -13,29 +13,34 @@ Sistema de extração automatizada de dados financeiros (Balanço Patrimonial + 
 - **Deploy**: Databricks Asset Bundles (DABs) → Databricks Apps
 - **PDFs**: armazenados em UC Volume `/Volumes/{catalog}/{schema}/documentos_pdf`
 
-### Workspace
-- **FEVM**: `fevm-fevm-pzanela-classic-aws.cloud.databricks.com`
-- **Profile**: `fe-vm-fevm-pzanela-classic-aws`
-- **Catalog**: `fevm_pzanela_classic_aws_catalog`
+### Workspace (target `fevm_pzanela` — atualizado 26/nov/2026)
+- **FEVM**: `fevm-pzanela-classic-aws.cloud.databricks.com` (o antigo `fevm-fevm-*`, org 7474649924416232, expirou em jun/2026)
+- **Profile**: `fevm-pzanela-classic-aws`
+- **Catalog**: `pzanela_classic_aws_catalog`
 - **Schema**: `ocr_financeiro`
-- **App URL**: `https://ocr-financeiro-7474649924416232.aws.databricksapps.com`
-- **App SP**: `5914cb1c-3156-41a7-b1ff-1aa9a0778977` (ID: 78499696348760)
+- **App URL**: `https://ocr-financeiro-7474645447198052.aws.databricksapps.com`
+- **App SP**: `2c0a0865-9127-4af2-96c3-c6ee6965de24` (`app-5jrgox`)
+- **Warehouse**: `1f1cd7a4c3054941` (warehouse_principal)
+- **MLflow experiment**: `/Users/pedro.zanela@databricks.com/experiments/ocr-financeiro` (ID 399092887471806)
 
 ### Lakebase
-- **Projeto**: `ocr-financeiro`
-- **Host**: `ep-raspy-credit-d2j0p33d.database.us-east-1.cloud.databricks.com`
+- **Instância/projeto**: `ocr-financeiro-pz` (criado 06/jul/2026) — é onde estão os dados
+- **Host**: `ep-red-dream-d2e9q92n.database.us-east-1.cloud.databricks.com`
 - **Database**: `ocr_financeiro`
 - **Branch**: `production`, **Endpoint**: `primary`
-- **Lakebase Role do SP**: `app-sp` (auth_method: LAKEBASE_OAUTH_V1, identity_type: SERVICE_PRINCIPAL)
-- **IMPORTANTE**: O `databricks.yml` DEVE ter `resources` com o postgres branch+database para não apagar o App Resource no deploy:
-  ```yaml
-  resources:
-    - name: "postgres"
-      postgres:
-        branch: "projects/ocr-financeiro/branches/production"
-        database: "projects/ocr-financeiro/branches/production/databases/db-w3xq-63lbn7fhdv"
-        permission: "CAN_CONNECT_AND_CREATE"
-  ```
+- Existe também um projeto `ocr-financeiro` (host `ep-plain-leaf-d21oun5h`) **vazio e sem uso** — sobra do setup antigo
+- O app gera a credencial pela instância (`LAKEBASE_INSTANCE`); os jobs pelo projeto (`var.lakebase_project`)
+- **IMPORTANTE**: O `databricks.yml` DEVE ter o resource `database` (instance_name + database_name) no app para não apagar o App Resource no deploy
+
+### LLM via Unity Gateway (FEVM)
+- Desde ~26/out/2026 o FEVM devolve 403 "Please use Unity Gateway" para `/serving-endpoints/databricks-claude-*`
+- Roteamento automático pelo nome do modelo: nome UC de 3 partes (`system.ai.claude-sonnet-4-6`) → `/ai-gateway/mlflow/v1`; nome legado (`databricks-claude-*`) → `/serving-endpoints`
+- Variáveis do bundle: `ocr_model` (extrator), `chat_model` (chat da revisão), `vision_model` (modo vision). Os outros targets mantêm os defaults legados
+- **Auth do endpoint → Gateway = SP `ocr-financeiro-llm`** (appId `4194a896-ab1b-4cfd-bbfe-8b6d9f5e5976`, OAuth M2M). client_id/secret em `pedro-zanela-scope/ocr-llm-sp-client-id` e `/ocr-llm-sp-client-secret`; **secret expira 26/nov/2028**. Env do endpoint: `DATABRICKS_HOST`, `OCR_MODEL`, `DATABRICKS_CLIENT_ID/SECRET` (refs de secret). Bundle: `llm_sp_client_id_key`/`llm_sp_client_secret_key` (vazias = PAT legado em `secret_key`)
+- **NÃO usar passagem automática de auth**: o MLflow aceita `DatabricksUCModelService`, mas o Model Serving não injeta credencial para model services do Gateway (doc "Authentication for agents (Model Serving)"; testado v5 em 26/nov/2026 → "default auth: cannot configure default credentials")
+- O PAT antigo `pedro-zanela-scope/techfin-ocr-pat` expirou (PATs no FEVM duram 90 dias)
+- `update_fewshot` preserva a config atual do endpoint (nome, tamanho, scale-to-zero, env vars/secrets) e lê as correções da `feedback_llm` do Lakebase (a tabela Delta `correcoes` não existe mais)
+- 1ª tentativa de job serverless com `%pip install -U` às vezes morre com SIGABRT; o retry automático passa
 
 ### Tabelas (Lakebase PostgreSQL)
 - `documentos` — texto OCR extraído (PK: document_name)
@@ -92,15 +97,17 @@ Sistema de extração automatizada de dados financeiros (Balanço Patrimonial + 
 ### Deploy
 ```bash
 cd ~/code/techfin
-databricks bundle deploy --target fevm_pzanela
-databricks bundle run ocr_financeiro_app --target fevm_pzanela --no-wait  # app
-databricks jobs run-now <JOB_ID> --profile fe-vm-fevm-pzanela-classic-aws --no-wait  # jobs
+databricks bundle deploy -t fevm_pzanela
+databricks bundle run ocr_financeiro_app -t fevm_pzanela          # app (env vars vêm do bundle, o app.yaml é ignorado)
+databricks bundle run register_model -t fevm_pzanela              # nova versão do modelo + update do endpoint
 ```
-- **Register model job**: 829535901995319
-- **Batch job**: 494297694677265
-- **Vision job**: 564671429208244
+- **Register model job**: 802805500690921
+- **Batch job**: 468622727428389
+- **Vision job**: 546765855142924
+- **Atualizar modelo (few-shot)**: 1045255552883947
+- O target default do bundle é `dev` (cliente) — sempre passar `-t fevm_pzanela`
 - Frontend build: `cd frontend && rm -rf dist && npm run build` (clean build necessário para novas classes Tailwind)
-- Após deploy do bundle, usar `databricks apps deploy ocr-financeiro --source-code-path ...` para forçar re-read do app.yaml
+- O `app.yaml` da raiz é legado (aponta p/ o FEVM antigo): no deploy via bundle as env vars vêm de `resources.apps.*.config.env`
 - Para subir em ambiente novo (cliente), seguir `DEPLOY.md` (runbook completo)
 
 ### Integração Techfin (PARC)
