@@ -4,6 +4,8 @@ export interface FieldDef {
   type: 'number' | 'text' | 'date' | 'enum'
   options?: { value: number; label: string }[]  // for enum type
   isTotal?: boolean
+  required?: boolean    // se true, valor não pode ficar vazio e bloqueia o Submeter
+  maxLength?: number    // limite de caracteres (apenas type='text')
 }
 
 export interface SectionDef {
@@ -15,22 +17,22 @@ export const SECTIONS: SectionDef[] = [
   {
     label: 'Identificação',
     fields: [
-      { label: 'Razão Social',           path: 'razao_social',                        type: 'text' },
-      { label: 'CNPJ',                   path: 'cnpj',                                type: 'text' },
-      { label: 'Período',                path: 'identificacao.periodo',               type: 'date' },
-      { label: 'Documento',              path: 'identificacao.tipo_documento',        type: 'enum',
+      { label: 'Razão Social',           path: 'razao_social',                        type: 'text', required: true, maxLength: 40 },
+      { label: 'CNPJ',                   path: 'cnpj',                                type: 'text', required: true },
+      { label: 'Período',                path: 'identificacao.periodo',               type: 'date', required: true },
+      { label: 'Documento',              path: 'identificacao.tipo_documento',        type: 'enum', required: true,
         options: [
           { value: 1, label: 'Balanço' },
           { value: 2, label: 'Balancete' },
         ] },
-      { label: 'Tipo de Demonstrativo',  path: 'identificacao.tipo_demonstrativo',    type: 'enum',
+      { label: 'Tipo de Demonstrativo',  path: 'identificacao.tipo_demonstrativo',    type: 'enum', required: true,
         options: [
           { value: 1, label: 'Anual' },
           { value: 2, label: 'Semestral' },
           { value: 3, label: 'Trimestral' },
           { value: 4, label: 'Mensal' },
         ] },
-      { label: 'Número de meses do demonstrativo', path: 'identificacao.numeroMeses', type: 'enum',
+      { label: 'Número de meses do demonstrativo', path: 'identificacao.numeroMeses', type: 'enum', required: true,
         options: Array.from({ length: 12 }, (_, i) => ({ value: i + 1, label: String(i + 1) })) },
       { label: 'Moeda',                  path: 'identificacao.moeda',                 type: 'text' },
       { label: 'Escala de Valores',      path: 'identificacao.escala_valores',        type: 'text' },

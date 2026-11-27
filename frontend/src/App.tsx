@@ -12,6 +12,8 @@ export interface DocSummary {
   revisado_count: number
   submetido_em: string | null
   finalizado_por: string | null
+  ultimo_revisor: string | null
+  ultima_revisao_em: string | null
 }
 
 export default function App() {
@@ -289,6 +291,7 @@ export default function App() {
                 lastSyncAt={lastSyncAt}
                 syncFailures={syncFailures}
                 onRefresh={loadDocs}
+                currentUser={currentUser}
               />
             )
           ) : (
@@ -440,7 +443,10 @@ export default function App() {
         {view === 'metrics' ? (
           <div className="flex-1 overflow-hidden"><MetricsDashboard /></div>
         ) : selected ? (
-          <FinancialReview documentName={selected} />
+          <FinancialReview
+            documentName={selected}
+            onDeleted={async () => { setSelected(null); await loadDocs() }}
+          />
         ) : (
           <div className="flex-1 flex flex-col items-center justify-center text-gray-300">
             <div className="w-16 h-16 mb-5 rounded-2xl bg-white border border-gray-100 shadow-sm flex items-center justify-center">

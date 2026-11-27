@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { DocSummary } from '../App'
 import {
-  IconSearch, IconSend, IconCheck, IconArrowsSort, IconAlertCircle, IconChecks,
+  IconSearch, IconSend, IconCheck, IconArrowsSort, IconAlertCircle, IconChecks, IconTrash,
 } from '@tabler/icons-react'
 
 interface Props {
@@ -13,6 +13,7 @@ interface Props {
   lastSyncAt?: number | null
   syncFailures?: number
   onRefresh?: () => void
+  currentUser?: string | null
 }
 
 type TabKey = 'pendentes' | 'concluidos'
@@ -73,7 +74,16 @@ function getDocumentGroup(criadoEm: string | null): string {
 const GROUP_ORDER = ['Hoje', 'Ontem', 'Esta semana', 'Mais antigos', 'Sem data']
 
 // ─── Sub-texto por status ──────────────────────────────────────────────────
-function metaText(doc: DocSummary): string {
+function shortRevisor(rev: string | null, currentUser: string | null): string {
+  if (!rev) return ''
+  if (currentUser && rev === currentUser) return 'você'
+  // email → parte antes do @
+  if (rev.includes('@')) return rev.split('@')[0]
+  // se tiver espaço, primeiro nome
+  return rev.split(/\s+/)[0]
+}
+
+function metaText(doc: DocSummary, currentUser: string | null = null): string {
   if (doc.status === 'submetido' && doc.submetido_em) {
     const d = new Date(doc.submetido_em)
     const now = new Date()
@@ -86,7 +96,12 @@ function metaText(doc: DocSummary): string {
     if (docDay === yest.toLocaleDateString('en-CA', { timeZone: tz })) return `submetido ontem ${time}`
     return `submetido em ${d.toLocaleDateString('pt-BR', { timeZone: tz })}`
   }
-  if (doc.status === 'em_revisao') return `em revisão · ${doc.revisado_count} revisado${doc.revisado_count !== 1 ? 's' : ''}`
+  if (doc.status === 'em_revisao') {
+    const rev = shortRevisor(doc.ultimo_revisor, currentUser)
+    const revPart = rev ? ` por ${rev}` : ''
+    const count = `${doc.revisado_count} revisado${doc.revisado_count !== 1 ? 's' : ''}`
+    return `em revisão${revPart} · ${count}`
+  }
   if (doc.status === 'erro_submissao') return 'falha no envio'
   return 'não revisado'
 }
@@ -112,14 +127,15 @@ const STATUS_PRIORITY: Record<DocSummary['status'], number> = {
 // ─── Componente principal ─────────────────────────────────────────────────
 export default function DocumentList({
   docs, selected, onSelect, onDelete, search,
-  syncFailures = 0, onRefresh,
+  syncFailures = 0, onRefresh, currentUser = null,
 }: Props) {
-  void onDelete  // delete via menu de contexto/detalhe; sidebar não mostra trash agora
   const [tab, setTab] = useState<TabKey>(() => (localStorage.getItem(TAB_LS_KEY) as TabKey) || 'pendentes')
   const [sortMenuOpen, setSortMenuOpen] = useState(false)
   const [sortBy, setSortBy] = useState<SortKey>(() => (localStorage.getItem(SORT_LS_KEYS[tab]) as SortKey) || 'recente')
   const [resubmitting, setResubmitting] = useState<string | null>(null)
   const [resubmitConfirm, setResubmitConfirm] = useState<DocSummary | null>(null)
+  const [deleteConfirm, setDeleteConfirm] = useState<DocSummary | null>(null)
+  const [deleting, setDeleting] = useState<string | null>(null)
 
   useEffect(() => { localStorage.setItem(TAB_LS_KEY, tab) }, [tab])
   useEffect(() => { localStorage.setItem(SORT_LS_KEYS[tab], sortBy) }, [sortBy, tab])
@@ -196,6 +212,16 @@ export default function DocumentList({
     }
   }
 
+  async function handleDelete(doc: DocSummary) {
+    setDeleting(doc.document_name)
+    setDeleteConfirm(null)
+    try {
+      await onDelete(doc.document_name)
+    } finally {
+      setDeleting(null)
+    }
+  }
+
   // ─── Render ────────────────────────────────────────────────────────────
   return (
     <div className="flex flex-col h-full min-h-0">
@@ -269,6 +295,9 @@ export default function DocumentList({
                     showResubmit={tab === 'concluidos'}
                     resubmitting={resubmitting === doc.document_name}
                     onResubmit={() => setResubmitConfirm(doc)}
+                    deleting={deleting === doc.document_name}
+                    onDelete={() => setDeleteConfirm(doc)}
+                    currentUser={currentUser}
                   />
                 ))}
               </ul>
@@ -276,6 +305,39 @@ export default function DocumentList({
           ))
         )}
       </div>
+
+      {/* Confirm modal de excluir */}
+      {deleteConfirm && (
+        <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/60" onClick={() => setDeleteConfirm(null)}>
+          <div className="bg-white rounded-xl shadow-xl max-w-md w-full mx-4 p-5 text-gray-900" onClick={e => e.stopPropagation()}>
+            <div className="flex items-start gap-3 mb-3">
+              <div className="w-9 h-9 rounded-full bg-red-50 border border-red-200 flex items-center justify-center shrink-0">
+                <IconTrash size={18} className="text-red-600" />
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-sm font-semibold mb-1">Excluir documento?</h3>
+                <p className="text-xs text-gray-700 break-words">
+                  <strong>{deleteConfirm.razao_social || deleteConfirm.document_name}</strong>
+                </p>
+                <p className="text-[11px] text-gray-500 mt-1.5">
+                  Esta ação é <strong>irreversível</strong>. Serão removidos: PDF, texto OCR, resultados extraídos, revisões em andamento e finalizações.
+                  O histórico de feedback (audit log) é preservado.
+                </p>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 mt-3">
+              <button onClick={() => setDeleteConfirm(null)} className="text-xs px-3 py-1.5 rounded border border-gray-200 hover:bg-gray-50">Cancelar</button>
+              <button
+                onClick={() => handleDelete(deleteConfirm)}
+                autoFocus
+                className="text-xs px-3 py-1.5 rounded bg-red-600 text-white hover:bg-red-700 font-semibold inline-flex items-center gap-1"
+              >
+                <IconTrash size={12} /> Excluir definitivamente
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Confirm modal de re-submeter */}
       {resubmitConfirm && (
@@ -315,7 +377,7 @@ function TabButton({ active, onClick, children }: { active: boolean; onClick: ()
 }
 
 function DocRow({
-  doc, selected, onClick, showResubmit, resubmitting, onResubmit,
+  doc, selected, onClick, showResubmit, resubmitting, onResubmit, deleting, onDelete, currentUser,
 }: {
   doc: DocSummary
   selected: boolean
@@ -323,6 +385,9 @@ function DocRow({
   showResubmit: boolean
   resubmitting: boolean
   onResubmit: () => void
+  deleting: boolean
+  onDelete: () => void
+  currentUser: string | null
 }) {
   const color = avatarColor(doc.cnpj, doc.document_name)
   const initials = getInitials(doc.razao_social, doc.document_name)
@@ -349,26 +414,39 @@ function DocRow({
           <p className={`text-xs font-semibold truncate leading-tight ${selected ? 'text-white' : 'text-white/80'}`}>
             {doc.razao_social ?? doc.document_name}
           </p>
-          <p className={`text-[10px] mt-0.5 truncate ${STATUS_TEXT[doc.status]}`}>
-            {metaText(doc)}
+          <p
+            className={`text-[10px] mt-0.5 truncate ${STATUS_TEXT[doc.status]}`}
+            title={doc.status === 'em_revisao' && doc.ultimo_revisor ? `Revisor: ${doc.ultimo_revisor}` : undefined}
+          >
+            {metaText(doc, currentUser)}
           </p>
         </div>
 
-        {/* Action: re-submeter (só em Concluídos, no hover) */}
-        {showResubmit && (
+        {/* Actions no hover */}
+        <div className="flex items-center gap-0.5 shrink-0 opacity-0 group-hover:opacity-100 transition-opacity">
+          {showResubmit && (
+            <button
+              onClick={(e) => { e.stopPropagation(); onResubmit() }}
+              disabled={resubmitting}
+              className="p-1 rounded text-white/40 hover:text-white hover:bg-white/10 transition-colors disabled:opacity-30"
+              title="Re-submeter à Techfin"
+            >
+              {resubmitting ? (
+                <IconCheck size={14} className="animate-pulse" />
+              ) : (
+                <IconSend size={14} />
+              )}
+            </button>
+          )}
           <button
-            onClick={(e) => { e.stopPropagation(); onResubmit() }}
-            disabled={resubmitting}
-            className="opacity-0 group-hover:opacity-100 p-1 rounded text-white/40 hover:text-white hover:bg-white/10 transition-all shrink-0 disabled:opacity-30"
-            title="Re-submeter à Techfin"
+            onClick={(e) => { e.stopPropagation(); onDelete() }}
+            disabled={deleting}
+            className="p-1 rounded text-white/40 hover:text-red-300 hover:bg-red-500/15 transition-colors disabled:opacity-30"
+            title="Excluir documento"
           >
-            {resubmitting ? (
-              <IconCheck size={14} className="animate-pulse" />
-            ) : (
-              <IconSend size={14} />
-            )}
+            <IconTrash size={14} className={deleting ? 'animate-pulse' : ''} />
           </button>
-        )}
+        </div>
       </div>
     </li>
   )

@@ -26,7 +26,8 @@ UC_SCHEMA = os.environ.get("UC_SCHEMA", "ocr_financeiro")
 # - REVISOES_TABLE: estado transitorio da revisao em andamento. UI le e escreve. Limpo no Submeter.
 # - FEEDBACK_TABLE: append-only, snapshot final no Submeter. Fonte para retreino/avaliacao.
 # - CORRECTIONS_TABLE: legado (renomeada para 'correcoes_legado'). Read-only.
-USE_LAKEBASE = bool(os.environ.get("LAKEBASE_HOST"))
+_lh = (os.environ.get("LAKEBASE_HOST") or "").strip().lower()
+USE_LAKEBASE = bool(_lh) and _lh not in ("none", "disabled", "false", "off")
 if USE_LAKEBASE:
     SOURCE_TABLE = "documentos"
     RESULTS_TABLE = "resultados"
@@ -54,6 +55,10 @@ PDF_VOLUME_PATH = os.environ.get("PDF_VOLUME_PATH", f"/Volumes/{UC_CATALOG}/{UC_
 OCR_ENDPOINT = os.environ.get("OCR_ENDPOINT", "extrator-financeiro")
 OCR_MODEL = os.environ.get("OCR_MODEL", "databricks-claude-sonnet-4-6")
 JUDGE_MODEL = os.environ.get("JUDGE_MODEL", "databricks-claude-opus-4-6")
+
+# Chat assistant — Foundation Model API endpoint para o agente conversacional
+# no painel de revisão. Reusa OAuth M2M do app, sem secret adicional.
+CHAT_MODEL_ENDPOINT = os.environ.get("CHAT_MODEL_ENDPOINT", "databricks-claude-sonnet-4-6")
 
 # ---------------------------------------------------------------------------
 # MLflow

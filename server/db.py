@@ -14,6 +14,8 @@ LAKEBASE_DB = os.environ.get("LAKEBASE_DB", "ocr_financeiro")
 LAKEBASE_PROJECT = os.environ.get("LAKEBASE_PROJECT", "ocr-financeiro")
 LAKEBASE_BRANCH = os.environ.get("LAKEBASE_BRANCH", "production")
 LAKEBASE_ENDPOINT = os.environ.get("LAKEBASE_ENDPOINT", "primary")
+# Lakebase Autoscaling (API nova) — set para usar /api/2.0/database/credentials
+LAKEBASE_INSTANCE = os.environ.get("LAKEBASE_INSTANCE", "")
 IS_DATABRICKS_APP = bool(os.environ.get("DATABRICKS_APP_NAME"))
 
 _cached_conn = None
@@ -31,27 +33,38 @@ def _get_token() -> tuple[str, str]:
         import logging
         logger = logging.getLogger("lakebase")
         w = WorkspaceClient()
-        endpoint_path = f"projects/{LAKEBASE_PROJECT}/branches/{LAKEBASE_BRANCH}/endpoints/{LAKEBASE_ENDPOINT}"
 
-        # Generate Lakebase-specific database credential
-        import base64
-        try:
-            resp = w.api_client.do(
-                "POST",
-                "/api/2.0/postgres/credentials",
-                body={"endpoint": endpoint_path},
-            )
-            token = resp.get("token", "")
-            # Decode JWT to check sub claim
-            parts = token.split(".")
-            if len(parts) >= 2:
-                payload = parts[1] + "=" * (4 - len(parts[1]) % 4)
-                claims = json.loads(base64.urlsafe_b64decode(payload))
-                logger.warning(f"Token claims: sub={claims.get('sub')}, client_id={claims.get('client_id')}, aud={claims.get('aud')}")
-            logger.warning(f"Got Lakebase credential token (len={len(token)})")
-        except Exception as e:
-            logger.warning(f"Failed to get Lakebase credential: {e}")
-            token = ""
+        token = ""
+        # 1. Lakebase Autoscaling (API nova) — preferida quando LAKEBASE_INSTANCE setado
+        if LAKEBASE_INSTANCE:
+            import uuid as _uuid
+            try:
+                resp = w.api_client.do(
+                    "POST",
+                    "/api/2.0/database/credentials",
+                    body={
+                        "instance_names": [LAKEBASE_INSTANCE],
+                        "request_id": str(_uuid.uuid4()),
+                    },
+                )
+                token = resp.get("token", "")
+                logger.warning(f"[lakebase-new] credential OK (len={len(token)})")
+            except Exception as e:
+                logger.warning(f"[lakebase-new] failed: {e}")
+
+        # 2. Fallback: Lakebase Provisioned (API antiga) com project/branch/endpoint
+        if not token:
+            endpoint_path = f"projects/{LAKEBASE_PROJECT}/branches/{LAKEBASE_BRANCH}/endpoints/{LAKEBASE_ENDPOINT}"
+            try:
+                resp = w.api_client.do(
+                    "POST",
+                    "/api/2.0/postgres/credentials",
+                    body={"endpoint": endpoint_path},
+                )
+                token = resp.get("token", "")
+                logger.warning(f"[lakebase-old] credential OK (len={len(token)})")
+            except Exception as e:
+                logger.warning(f"[lakebase-old] failed: {e}")
 
         try:
             me = w.current_user.me()

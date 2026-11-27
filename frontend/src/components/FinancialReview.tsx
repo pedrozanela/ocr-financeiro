@@ -4,10 +4,12 @@ import FieldSection from './FieldSection'
 import OcrTextPanel from './OcrTextPanel'
 import PontosDeAtencao from './PontosDeAtencao'
 import RulesPanel from './RulesPanel'
+import ChatDrawer, { type ChatItem } from './ChatDrawer'
 import { SECTIONS } from './fieldDefinitions'
 
 interface Props {
   documentName: string
+  onDeleted?: () => void
 }
 
 export interface Correction {
@@ -188,7 +190,7 @@ function LoadingSkeleton() {
   )
 }
 
-export default function FinancialReview({ documentName }: Props) {
+export default function FinancialReview({ documentName, onDeleted }: Props) {
   const [records, setRecords] = useState<DocRecord[]>([])
   const [recordIdx, setRecordIdx] = useState(0)
   const [corrections, setCorrections] = useState<CorrectionsMap>({})
@@ -210,6 +212,13 @@ export default function FinancialReview({ documentName }: Props) {
   const [docStatus, setDocStatus] = useState<string>('em_revisao')
   const [toast, setToast] = useState<ToastState | null>(null)
   const toastRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  // Chat assistant
+  const [chatOpen, setChatOpen] = useState(false)
+  const [chatMessages, setChatMessages] = useState<ChatItem[]>([])
+  // Excluir documento
+  const [deleteConfirm, setDeleteConfirm] = useState(false)
+  const [deleting, setDeleting] = useState(false)
+  const [deleteError, setDeleteError] = useState<string | null>(null)
 
   function showToast(message: string, kind: ToastKind = 'success') {
     if (toastRef.current) clearTimeout(toastRef.current)
@@ -231,6 +240,7 @@ export default function FinancialReview({ documentName }: Props) {
     setRecordIdx(0)
     setCorrections({})
     setActiveTab(0)
+    setChatMessages([])  // limpa conversa ao trocar de documento
     Promise.all([
       fetch(`/api/documents/${encodeURIComponent(documentName)}`).then(r => r.json()),
       fetch(`/api/corrections/${encodeURIComponent(documentName)}`).then(r => r.json()),
@@ -444,6 +454,67 @@ export default function FinancialReview({ documentName }: Props) {
     }
   }
 
+  async function handleDeleteDoc() {
+    setDeleting(true)
+    setDeleteError(null)
+    try {
+      const r = await fetch(`/api/documents/${encodeURIComponent(documentName)}`, { method: 'DELETE' })
+      if (!r.ok) {
+        const msg = await _parseErr(r)
+        setDeleteError(msg)
+        return
+      }
+      setDeleteConfirm(false)
+      showToast('Documento excluído')
+      onDeleted?.()
+    } catch (e) {
+      setDeleteError(e instanceof Error ? e.message : 'Erro ao excluir')
+    } finally {
+      setDeleting(false)
+    }
+  }
+
+  async function applySuggestion(campo: string, valorCorreto: number, justificativa: string): Promise<boolean> {
+    const valorExtraido = getNestedValue(records[recordIdx]?.data ?? {}, campo)
+    const valorStr = valorCorreto.toString()
+    const comentario = `(via Assistente IA) ${justificativa}`.slice(0, 500)
+    try {
+      const te  = records[recordIdx]?.tipo_entidade ?? ''
+      const per = records[recordIdx]?.periodo ?? ''
+      const r = await fetch('/api/corrections', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          document_name: documentName, tipo_entidade: te, periodo: per,
+          campo, valor_extraido: valorExtraido, valor_correto: valorStr,
+          comentario, tipo_erro: null, auto_confirm: true,
+        }),
+      })
+      if (!r.ok) {
+        const msg = await _parseErr(r)
+        showToast(`Erro ao aplicar: ${msg}`, 'error')
+        return false
+      }
+      const nowIso = new Date().toISOString()
+      const key = corrKey(campo, te, per)
+      setCorrections(prev => ({
+        ...prev,
+        [key]: {
+          campo, tipo_entidade: te, periodo: per,
+          valor_extraido: valorExtraido, valor_correto: valorStr,
+          comentario, status: 'confirmado',
+          confirmado_em: nowIso, confirmado_por: null,
+          tipo_erro: null,
+        },
+      }))
+      showToast('Sugestão aplicada')
+      return true
+    } catch (e) {
+      showToast(`Erro de rede: ${e instanceof Error ? e.message : 'desconhecido'}`, 'error')
+      return false
+    }
+  }
+
   if (loading) return <LoadingSkeleton />
   if (!records.length) {
     return (
@@ -476,7 +547,22 @@ export default function FinancialReview({ documentName }: Props) {
   // Count LLM-puro fields (sem correção) — usado para gate do botão Submeter
   const reviewableFields = SECTIONS.flatMap(s => s.fields).filter(f => !f.isTotal && f.type !== 'text')
   const llmPuroCount = reviewableFields.filter(f => !recordCorrections[f.path]).length
-  const canSubmit = llmPuroCount === 0
+
+  // Campos required vazios — bloqueiam Submeter mesmo se já revisados
+  const requiredFields = SECTIONS.flatMap(s => s.fields).filter(f => f.required)
+  const missingRequired = requiredFields.filter(f => {
+    const corr = recordCorrections[f.path]
+    const value = corr ? corr.valor_correto : getNestedValue(data, f.path)
+    return !value || value.trim() === ''
+  })
+  // Razão social não pode exceder 40 chars
+  const tooLongRazao = (() => {
+    const f = requiredFields.find(x => x.path === 'razao_social')
+    if (!f || !f.maxLength) return false
+    const v = recordCorrections['razao_social']?.valor_correto ?? getNestedValue(data, 'razao_social')
+    return v && v.length > f.maxLength
+  })()
+  const canSubmit = llmPuroCount === 0 && missingRequired.length === 0 && !tooLongRazao
 
   const OCR_TAB    = SECTIONS.length
   const PONTOS_TAB = SECTIONS.length + 1
@@ -611,7 +697,15 @@ export default function FinancialReview({ documentName }: Props) {
                 <button
                   onClick={() => canSubmit && setSubmitConfirm(true)}
                   disabled={submitting || !canSubmit}
-                  title={canSubmit ? '' : `Revise os ${llmPuroCount} campo${llmPuroCount !== 1 ? 's' : ''} pendente${llmPuroCount !== 1 ? 's' : ''} antes de submeter`}
+                  title={
+                    canSubmit
+                      ? ''
+                      : tooLongRazao
+                        ? 'Razão Social excede 40 caracteres — encurte antes de submeter'
+                        : missingRequired.length > 0
+                          ? `Preencha os campos obrigatórios: ${missingRequired.map(f => f.label).join(', ')}`
+                          : `Revise os ${llmPuroCount} campo${llmPuroCount !== 1 ? 's' : ''} pendente${llmPuroCount !== 1 ? 's' : ''} antes de submeter`
+                  }
                   className={`inline-flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg transition-all font-semibold ${
                     canSubmit
                       ? 'bg-emerald-600 text-white hover:bg-emerald-700 shadow-sm disabled:opacity-40'
@@ -657,6 +751,32 @@ export default function FinancialReview({ documentName }: Props) {
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
                 </svg>
                 {showPdf ? 'Fechar PDF' : 'Ver PDF'}
+              </button>
+
+              <button
+                onClick={() => setChatOpen(v => !v)}
+                className={`inline-flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg border transition-all ${
+                  chatOpen
+                    ? 'bg-blue-600 text-white border-blue-600'
+                    : 'bg-white text-blue-700 border-blue-200 hover:bg-blue-50 hover:border-blue-300'
+                }`}
+                title="Assistente IA: explique números, valide o balanço, sugira correções"
+              >
+                <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.8} d="M8 10h.01M12 10h.01M16 10h.01M9 16H5a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v8a2 2 0 01-2 2h-5l-5 5v-5z" />
+                </svg>
+                {chatOpen ? 'Fechar IA' : 'Assistente IA'}
+              </button>
+
+              <button
+                onClick={() => { setDeleteError(null); setDeleteConfirm(true) }}
+                disabled={deleting}
+                className="inline-flex items-center justify-center w-8 h-8 rounded-lg border border-gray-200 bg-white text-gray-400 hover:bg-red-50 hover:border-red-200 hover:text-red-600 transition-all disabled:opacity-40"
+                title="Excluir documento"
+              >
+                <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6M1 7h22m-7 0V5a2 2 0 00-2-2h-4a2 2 0 00-2 2v2" />
+                </svg>
               </button>
             </div>
           </div>
@@ -913,7 +1033,92 @@ export default function FinancialReview({ documentName }: Props) {
         )
       })()}
 
+      {/* Modal de confirmação de exclusão */}
+      {deleteConfirm && (
+        <div
+          className="fixed inset-0 z-40 flex items-center justify-center bg-black/50"
+          onClick={() => !deleting && setDeleteConfirm(false)}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape' && !deleting) setDeleteConfirm(false)
+          }}
+          tabIndex={-1}
+        >
+          <div
+            className="bg-white rounded-xl shadow-xl max-w-md w-full mx-4 p-6"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3 mb-4">
+              <div className="w-10 h-10 rounded-full bg-red-50 border border-red-200 flex items-center justify-center shrink-0">
+                <svg className="w-5 h-5 text-red-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6M1 7h22m-7 0V5a2 2 0 00-2-2h-4a2 2 0 00-2 2v2" />
+                </svg>
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-base font-semibold text-gray-900">
+                  Excluir documento?
+                </h3>
+                <p className="text-sm text-gray-600 mt-1 break-words">
+                  <strong>{data?.razao_social ?? documentName}</strong>
+                </p>
+                <p className="text-xs text-gray-500 mt-2">
+                  Esta ação é <strong>irreversível</strong>. Serão removidos: PDF, texto OCR, resultados extraídos, revisões em andamento e finalizações.
+                  O histórico de feedback (audit log) é preservado.
+                </p>
+              </div>
+            </div>
+            {deleteError && (
+              <div className="mb-3 flex items-center gap-2 text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+                {deleteError}
+              </div>
+            )}
+            <div className="flex justify-end gap-2 mt-4">
+              <button
+                onClick={() => setDeleteConfirm(false)}
+                disabled={deleting}
+                className="text-sm px-4 py-2 rounded-lg border border-gray-200 text-gray-700 hover:bg-gray-50 disabled:opacity-40"
+              >
+                Cancelar
+              </button>
+              <button
+                onClick={handleDeleteDoc}
+                disabled={deleting}
+                autoFocus
+                className="text-sm px-4 py-2 rounded-lg bg-red-600 text-white font-semibold hover:bg-red-700 disabled:opacity-40"
+              >
+                {deleting ? 'Excluindo…' : 'Excluir definitivamente'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {toast && <Toast message={toast.message} kind={toast.kind} onDone={() => setToast(null)} />}
+
+      <ChatDrawer
+        isOpen={chatOpen}
+        onClose={() => setChatOpen(false)}
+        documentName={documentName}
+        tipoEntidade={curTe}
+        periodo={curPer}
+        contextSnapshot={{
+          data,
+          corrections: Object.fromEntries(Object.entries(recordCorrections).map(([k, v]) => [k, {
+            valor_extraido: v.valor_extraido,
+            valor_correto: v.valor_correto,
+            status: v.status,
+            tipo_erro: v.tipo_erro,
+          }])),
+          assessment: current.assessment ?? [],
+          razao_social: data?.razao_social,
+          tipo_entidade: curTe,
+          periodo: curPer,
+        }}
+        messages={chatMessages}
+        setMessages={setChatMessages}
+        onApplySuggestion={applySuggestion}
+        getFieldValue={(campo) => getNestedValue(data, campo)}
+        readOnly={isFinalized}
+      />
     </div>
   )
 }

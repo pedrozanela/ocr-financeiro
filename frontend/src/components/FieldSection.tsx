@@ -289,7 +289,13 @@ export default function FieldSection({
   async function bulkConfirmGroup(fields: FieldDef[]) {
     if (!onBulkConfirm) return
     const toConfirm = fields
-      .filter(f => !corrections[f.path] && f.type !== 'text') // só LLM puro, ignora text livre
+      .filter(f => {
+        if (corrections[f.path]) return false                 // já revisado
+        if (f.type === 'text' && !f.required) return false    // text livre (Moeda/Escala) não entra no bulk
+        const v = getValue(data, f.path)
+        if (!v || v.trim() === '') return false               // nunca confirma vazio (especialmente required)
+        return true
+      })
       .map(f => ({
         campo: f.path,
         valor_extraido: getValue(data, f.path),
@@ -801,14 +807,32 @@ function EditForm({
   const [expanded, setExpanded] = useState<boolean>(!!initialTipo || !!initialDetalhe)
   const [tipoErro, setTipoErro] = useState<string | null>(initialTipo)
   const [detalhe, setDetalhe] = useState<string>(initialDetalhe || '')
+  const [validationError, setValidationError] = useState<string | null>(null)
   // Foco automático no input ao abrir o editor
   useEffect(() => {
     const t = setTimeout(() => inputRef.current?.focus(), 10)
     return () => clearTimeout(t)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  function validate(): string | null {
+    const v = (value ?? '').toString().trim()
+    if (field.required && !v) return `${field.label} é obrigatório.`
+    if (field.maxLength && v.length > field.maxLength) {
+      return `${field.label} deve ter no máximo ${field.maxLength} caracteres (atual: ${v.length}).`
+    }
+    return null
+  }
+
+  function tryCommit() {
+    const err = validate()
+    if (err) { setValidationError(err); return }
+    setValidationError(null)
+    onCommit(tipoErro, detalhe.trim())
+  }
+
   function handleKey(e: React.KeyboardEvent<HTMLInputElement>) {
-    if (e.key === 'Enter') { e.preventDefault(); onCommit(tipoErro, detalhe.trim()) }
+    if (e.key === 'Enter') { e.preventDefault(); tryCommit() }
     else if (e.key === 'Escape') { e.preventDefault(); onCancel() }
   }
   function toggleExpand() {
@@ -880,7 +904,24 @@ function EditForm({
               ref={inputRef}
               type={field.type === 'date' ? 'date' : 'text'}
               value={value}
-              onChange={e => setValue(e.target.value)}
+              min={field.type === 'date' ? '1900-01-01' : undefined}
+              max={field.type === 'date' ? '2999-12-31' : undefined}
+              maxLength={field.type === 'text' && field.maxLength ? field.maxLength : undefined}
+              onChange={e => {
+                const v = e.target.value
+                if (field.type === 'date' && v) {
+                  // Limita ano a 4 dígitos (≤ 2999) — alguns browsers permitem 5+ dígitos
+                  const m = v.match(/^(\d{1,4})-(\d{2})-(\d{2})$/)
+                  if (m) {
+                    const year = parseInt(m[1], 10)
+                    if (year > 2999) { setValue(`2999-${m[2]}-${m[3]}`); return }
+                  }
+                }
+                // Limita maxLength para text (caso paste exceda — chrome respeita, mas garantimos)
+                const next = field.type === 'text' && field.maxLength ? v.slice(0, field.maxLength) : v
+                setValue(next)
+                if (validationError) setValidationError(null)
+              }}
               onKeyDown={handleKey}
               onBlur={() => {
                 // Re-formata para BR ao perder foco (apenas number, sem skipScale)
@@ -895,6 +936,17 @@ function EditForm({
           </>
         )}
         <div className="flex items-center gap-1.5 ml-auto">
+          {field.type === 'text' && field.maxLength && (
+            <span className={`text-[10px] tabular-nums ${
+              (value?.length ?? 0) > field.maxLength
+                ? 'text-red-600 font-semibold'
+                : (value?.length ?? 0) >= field.maxLength - 5
+                  ? 'text-amber-600'
+                  : 'text-gray-400'
+            }`}>
+              {value?.length ?? 0}/{field.maxLength}
+            </span>
+          )}
           <button
             onClick={onCancel}
             disabled={saving}
@@ -903,7 +955,7 @@ function EditForm({
             <IconX size={12} /> Cancelar
           </button>
           <button
-            onClick={() => onCommit(tipoErro, detalhe.trim())}
+            onClick={tryCommit}
             disabled={saving}
             className="inline-flex items-center gap-1 text-xs px-2.5 py-1 rounded-md bg-blue-600 text-white hover:bg-blue-700 font-medium disabled:opacity-40"
           >
@@ -911,6 +963,13 @@ function EditForm({
           </button>
         </div>
       </div>
+
+      {validationError && (
+        <div className="text-[11px] text-red-700 bg-red-50 border border-red-200 rounded px-2 py-1 inline-flex items-center gap-1">
+          <IconAlertCircle size={12} className="shrink-0" />
+          <span>{validationError}</span>
+        </div>
+      )}
 
       {/* Linha meta: original + restaurar + adicionar contexto */}
       <div className="flex items-center gap-3 text-[11px]">

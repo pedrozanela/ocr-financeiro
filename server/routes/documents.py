@@ -365,6 +365,15 @@ def sidebar_state():
             FROM {REVISOES_TABLE}
             GROUP BY document_name
         ),
+        revisor_atual AS (
+            -- Último revisor ativo (status != 'llm'), por documento.
+            -- DISTINCT ON pega 1 linha por document_name, ordenando por revisado_em DESC.
+            SELECT DISTINCT ON (document_name)
+                   document_name, revisado_por, revisado_em
+            FROM {REVISOES_TABLE}
+            WHERE status != 'llm' AND revisado_por IS NOT NULL AND revisado_por != ''
+            ORDER BY document_name, revisado_em DESC NULLS LAST
+        ),
         finalizados AS (
             SELECT document_name,
                    MAX(finalizado_em) AS finalizado_em,
@@ -380,6 +389,8 @@ def sidebar_state():
                COALESCE(rc.revisado_count, 0) AS revisado_count,
                CAST(f.finalizado_em AS STRING) AS submetido_em,
                COALESCE(f.finalizado_por, '') AS finalizado_por,
+               COALESCE(ra.revisado_por, '') AS ultimo_revisor,
+               CAST(ra.revisado_em AS STRING) AS ultima_revisao_em,
                CASE
                  WHEN f.finalizado_em IS NOT NULL AND COALESCE(rc.revisado_count, 0) = 0 THEN 'submetido'
                  WHEN COALESCE(rc.revisado_count, 0) > 0 THEN 'em_revisao'
@@ -387,6 +398,7 @@ def sidebar_state():
                END AS status
         FROM doc_info d
         LEFT JOIN revisoes_count rc ON rc.document_name = d.document_name
+        LEFT JOIN revisor_atual ra  ON ra.document_name = d.document_name
         LEFT JOIN finalizados f     ON f.document_name = d.document_name
         ORDER BY d.ingested_at DESC NULLS LAST
     """)
