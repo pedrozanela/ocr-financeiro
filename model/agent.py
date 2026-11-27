@@ -1391,7 +1391,11 @@ class TechFinExtractorAgent(PythonModel):
                                  "finish_reason": str(finish_reason),
                                  "completion_tokens": extract_usage["completion_tokens"]}])
 
-        return results if len(results) > 1 else results[0]
+        # Uma saída por linha de entrada (assinatura: output STRING): o JSON com todas as
+        # demonstrações do documento. Antes, com 1 texto, devolvia a lista interna — o
+        # serving virava "um item por registro" e quebrava inferência em lote (ai_query).
+        # Os notebooks que chamam o endpoint já fazem json.loads quando recebem string.
+        return [json.dumps(r, ensure_ascii=False) for r in results]
 
 
 # Necessário para code-based logging

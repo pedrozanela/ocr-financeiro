@@ -42,6 +42,18 @@ Sistema de extração automatizada de dados financeiros (Balanço Patrimonial + 
 - `update_fewshot` preserva a config atual do endpoint (nome, tamanho, scale-to-zero, env vars/secrets) e lê as correções da `feedback_llm` do Lakebase (a tabela Delta `correcoes` não existe mais)
 - 1ª tentativa de job serverless com `%pip install -U` às vezes morre com SIGABRT; o retry automático passa
 
+### Pipeline Lakeflow (ingestão → gold)
+- **Spark Declarative Pipeline** `ocr-financeiro-pipeline` (`pipelines/ocr_financeiro/`, serverless, triggered):
+  - `bronze_pdfs` — Auto Loader `binaryFile` no Volume `documentos_pdf/*.pdf` (`allowOverwrites`: PDF reenviado é reprocessado)
+  - `bronze_textos` — Auto Loader `parquet` em `documentos_pdf/landing_texto/` (textos extraídos fora, ex.: carga histórica da POC)
+  - `silver_documentos` — 2 append flows (`ai_parse_document` p/ PDF + texto importado)
+  - `silver_extracoes` — `ai_query('extrator-financeiro', ..., failOnError => false)`; expectation `extracao_sem_erro`
+  - `silver_resultados` — 1 linha por empresa × data-base × entidade (`explode(from_json(..., 'ARRAY<STRING>'))`)
+  - `gold_demonstracoes` — materialized view (valores em R$, visão principal, último exercício); expectation `balanco_fecha`. Fonte da Metric View `mv_indicadores_financeiros` → Genie
+- **Job `ocr-financeiro-ingestao`**: gatilho por chegada de arquivo no Volume + disparado pelo upload do app (`INGEST_JOB_ID`); tarefas `pipeline` → `publicar_app` (`notebooks/publicar_lakebase.py`: leva a extração mais recente ao Lakebase, nunca sobrescreve doc com revisão humana em andamento nem publica extração vazia)
+- "Reprocessar" do app continua no `batch_job` (o Auto Loader não reprocessa arquivo que não mudou)
+- Few-shot (`ocr-financeiro-atualizar-modelo`) agendado toda segunda 06h; sai cedo se não houver correções novas
+
 ### Tabelas (Lakebase PostgreSQL)
 - `documentos` — texto OCR extraído (PK: document_name)
 - `resultados` — JSON financeiro extraído (LLM bruto) + assessment (PK: document_name, tipo_entidade, periodo)

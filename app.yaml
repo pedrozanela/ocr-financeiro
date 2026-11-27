@@ -1,5 +1,7 @@
-# Databricks App config.
-# Editar env vars abaixo por ambiente antes do deploy.
+# Databricks App config — usado SÓ em deploy fora do bundle (ex.: botão "Deploy"
+# na UI de Apps). No `databricks bundle run ocr_financeiro_app -t <target>` as env
+# vars vêm de resources.apps.ocr_financeiro_app.config.env (databricks.yml) e este
+# arquivo é ignorado. Valores abaixo = target fevm_pzanela (FEVM AWS, nov/2026).
 command:
   - python
   - -m
@@ -11,28 +13,35 @@ command:
   - "8000"
 
 env:
-  # ---- EDITAR POR AMBIENTE ----
   - name: WAREHOUSE_ID
-    value: "2cfb6ce796f96ba4"
+    value: "1f1cd7a4c3054941"
   - name: SERVERLESS_WAREHOUSE_ID
-    value: "2cfb6ce796f96ba4"
+    value: "1f1cd7a4c3054941"
   - name: UC_CATALOG
-    value: "fevm_pzanela_classic_aws_catalog"
+    value: "pzanela_classic_aws_catalog"
   - name: UC_SCHEMA
     value: "ocr_financeiro"
   - name: OCR_ENDPOINT
     value: "extrator-financeiro"
-  # Jobs — IDs do workspace fevm-pzanela-classic-aws
+  # Jobs (IDs do bundle no FEVM)
   - name: FEWSHOT_JOB_ID
-    value: "403711838568059"
+    value: "1045255552883947"
   - name: BATCH_JOB_ID
-    value: "494297694677265"
+    value: "468622727428389"
+  # Upload → job de ingestão Lakeflow (pipeline + publicação no app)
+  - name: INGEST_JOB_ID
+    value: "691190986286266"
   - name: VISION_JOB_ID
-    value: "564671429208244"
+    value: "546765855142924"
   # Lakebase
   - name: LAKEBASE_HOST
-    value: "ep-raspy-credit-d2j0p33d.database.us-east-1.cloud.databricks.com"
+    value: "ep-red-dream-d2e9q92n.database.us-east-1.cloud.databricks.com"
   - name: LAKEBASE_DB
     value: "ocr_financeiro"
   - name: LAKEBASE_PROJECT
-    value: "ocr-financeiro"
+    value: "ocr-financeiro-pz"
+  - name: LAKEBASE_INSTANCE
+    value: "ocr-financeiro-pz"
+  # Chat da revisão via Unity Gateway
+  - name: CHAT_MODEL_ENDPOINT
+    value: "system.ai.claude-sonnet-4-6"

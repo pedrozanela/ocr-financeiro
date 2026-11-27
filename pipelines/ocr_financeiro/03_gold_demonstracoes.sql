@@ -1,26 +1,37 @@
 -- =============================================================================
--- gold_demonstracoes — uma linha por empresa x data-base x tipo de entidade,
--- valores em REAIS (escala do balanço normalizada), a partir da última extração
--- do modelo (tabela resultados). Base da Metric View mv_indicadores_financeiros.
---
--- Uso: substituir ${catalog}/${schema} e executar num SQL warehouse.
--- Sinais: seguem o documento (Regra 22) — custos e despesas costumam vir negativos.
+-- Gold — gold_demonstracoes (materialized view do pipeline Lakeflow)
+-- Uma linha por empresa x data-base x tipo de entidade, valores em REAIS (escala do
+-- balanço normalizada). Fonte da Metric View mv_indicadores_financeiros e do Genie.
+-- Sinais seguem o documento (Regra 22): custos e despesas costumam vir negativos.
 -- =============================================================================
-CREATE OR REPLACE VIEW ${catalog}.${schema}.gold_demonstracoes
-COMMENT 'Demonstrações financeiras (Balanço Patrimonial + DRE) extraídas pelo OCR Financeiro, uma linha por empresa x data-base x tipo de entidade, valores em reais. Fonte: última extração do modelo (antes da revisão humana).'
+CREATE OR REFRESH MATERIALIZED VIEW gold_demonstracoes (
+  CONSTRAINT balanco_fecha EXPECT (
+    ativo_total IS NULL OR passivo_total IS NULL
+    OR abs(ativo_total - passivo_total) <= greatest(1, 0.01 * abs(ativo_total))
+  )
+)
+COMMENT 'Demonstrações financeiras (Balanço Patrimonial + DRE) extraídas pelo OCR Financeiro, uma linha por empresa x data-base x tipo de entidade, valores em reais. Fonte: última extração do pipeline (antes da revisão humana).'
 AS
-WITH base AS (
+WITH ultima AS (
+  -- extração mais recente de cada demonstração (um PDF reenviado gera nova extração)
+  SELECT * FROM (
+    SELECT *, row_number() OVER (
+      PARTITION BY document_name, tipo_entidade, periodo ORDER BY extraido_em DESC) AS rn
+    FROM silver_resultados
+  ) WHERE rn = 1
+),
+base AS (
   SELECT
     r.document_name,
     r.extracted_json AS j,
-    r.modelo_versao,
-    r.processado_em,
-    CASE upper(coalesce(r.extracted_json:identificacao.escala_valores::string, r.escala_valores))
+    r.modelo_endpoint AS modelo_versao,
+    r.extraido_em AS processado_em,
+    CASE coalesce(r.escala_valores, '')
       WHEN 'MILHARES' THEN 1000D
       WHEN 'MILHOES'  THEN 1000000D
       ELSE 1D
     END AS fator
-  FROM ${catalog}.${schema}.resultados r
+  FROM ultima r
 ),
 valores AS (
   SELECT

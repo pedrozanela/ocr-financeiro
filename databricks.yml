@@ -85,6 +85,11 @@ targets:
       llm_sp_client_id_key: "ocr-llm-sp-client-id"
       llm_sp_client_secret_key: "ocr-llm-sp-client-secret"
     resources:
+      jobs:
+        ingestao:
+          permissions:
+            - level: CAN_MANAGE_RUN
+              service_principal_name: ${var.app_sp_id}
       apps:
         ocr_financeiro_app:
           resources:
@@ -160,7 +165,58 @@ targets:
       secret_key: "pat"
 
 resources:
+  # ── Lakeflow Spark Declarative Pipeline: Volume → bronze → silver → gold ──────
+  pipelines:
+    ocr_financeiro_pipeline:
+      name: "ocr-financeiro-pipeline"
+      catalog: ${var.catalog}
+      schema: ${var.schema}
+      serverless: true
+      continuous: false
+      channel: CURRENT
+      libraries:
+        - glob:
+            include: ./pipelines/ocr_financeiro/**
+      configuration:
+        ocr.volume_pdfs: /Volumes/${var.catalog}/${var.schema}/documentos_pdf/
+        ocr.landing_texto: /Volumes/${var.catalog}/${var.schema}/documentos_pdf/landing_texto/
+        ocr.endpoint: ${var.endpoint_name}
+
   jobs:
+    # ── Lakeflow Job: PDF chega no Volume → pipeline → publica no app (Lakebase) ─
+    ingestao:
+      name: "ocr-financeiro-ingestao"
+      description: "Ingestão ponta a ponta: Auto Loader no Volume, extração, gold e publicação no app de revisão."
+      max_concurrent_runs: 1
+      queue:
+        enabled: true
+      trigger:
+        pause_status: UNPAUSED
+        file_arrival:
+          url: /Volumes/${var.catalog}/${var.schema}/documentos_pdf/
+      tasks:
+        - task_key: pipeline
+          pipeline_task:
+            pipeline_id: ${resources.pipelines.ocr_financeiro_pipeline.id}
+        - task_key: publicar_app
+          depends_on:
+            - task_key: pipeline
+          notebook_task:
+            notebook_path: ./notebooks/publicar_lakebase.py
+            base_parameters:
+              catalog: ${var.catalog}
+              schema: ${var.schema}
+              lakebase_host: ${var.lakebase_host}
+              lakebase_db: "ocr_financeiro"
+              lakebase_project: ${var.lakebase_project}
+              pdf_name: ""
+            source: WORKSPACE
+          environment_key: default
+      environments:
+        - environment_key: default
+          spec:
+            client: "5"
+
     setup_secret_scope:
       name: "ocr-financeiro-setup-secret-scope"
       tasks:
@@ -358,7 +414,7 @@ resources:
       schedule:
         quartz_cron_expression: "0 0 6 ? * MON"
         timezone_id: "America/Sao_Paulo"
-        pause_status: PAUSED
+        pause_status: UNPAUSED
 
     # ── Vision OCR — Modo Vision ──────────────────────────────────────────────
     vision_extraction:
@@ -442,6 +498,8 @@ resources:
             value: ${resources.jobs.update_fewshot_weekly.id}
           - name: BATCH_JOB_ID
             value: ${resources.jobs.batch_job.id}
+          - name: INGEST_JOB_ID
+            value: ${resources.jobs.ingestao.id}
           - name: VISION_JOB_ID
             value: ${resources.jobs.vision_extraction.id}
           - name: LAKEBASE_HOST

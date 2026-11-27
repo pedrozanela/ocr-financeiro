@@ -68,8 +68,9 @@ async def upload_document(file: UploadFile = File(...)):
 
     # 3. Trigger the batch_job to process only this PDF
     try:
-        job_id = _get_batch_job_id(client)
-        print(f"[upload] Triggering batch job {job_id} for {document_name}")
+        # Job de ingestão Lakeflow (pipeline + publicação no app); fallback: batch_job
+        job_id = int(os.environ.get("INGEST_JOB_ID") or 0) or _get_batch_job_id(client)
+        print(f"[upload] Triggering ingest job {job_id} for {document_name}")
         run = client.jobs.run_now(job_id=job_id, notebook_params={"pdf_name": document_name})
         _runs[document_name] = run.run_id
         print(f"[upload] Job run {run.run_id} started for {document_name}")
